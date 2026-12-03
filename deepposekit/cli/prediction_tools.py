@@ -145,6 +145,7 @@ def trace(args):
     }
     output = _output(args, (".png",), args.predictions, args.skeleton)
     from matplotlib import pyplot as plt
+    from matplotlib.collections import PolyCollection
 
     frames = np.arange(start, stop)
     threshold = args.confidence_threshold
@@ -169,29 +170,49 @@ def trace(args):
             keep = np.isfinite(confidence) & (confidence >= threshold)
             # Frame centers are integers. Shade each full frame, including isolated hits.
             edges = np.flatnonzero(np.diff(keep, prepend=False, append=False))
-            starts, stops = edges[::2], edges[1::2]
-            spans = np.column_stack((starts + start - 0.5, stops - starts))
-            if spans.size:
+            if edges.size:
+                edges = edges + start - 0.5
+                starts, stops = edges[::2], edges[1::2]
+                rectangles = np.empty((len(starts), 4, 2))
+                rectangles[:, :, 0] = np.column_stack((starts, starts, stops, stops))
+                rectangles[:, :, 1] = (0, 1, 1, 0)
                 for axis in time_axes:
-                    axis.broken_barh(
-                        spans,
-                        (0, 1),
+                    shading = PolyCollection(
+                        rectangles,
                         transform=axis.get_xaxis_transform(),
                         facecolors=color,
                         alpha=0.15,
-                        linewidth=0,
+                        linewidths=0,
                     )
+                    # Shading spans the plot height in axes units. Only its
+                    # horizontal edges belong in the data limits.
+                    axis.add_collection(shading, autolim=False)
+                    axis.update_datalim([(starts[0], 0), (stops[-1], 0)], updatey=False)
             x, y = np.where(keep, (x, y), np.nan)
         trajectory.plot(x, y, color=color, marker="o", markersize=3, linewidth=1)
 
     if threshold is not None:
-        confidence_axis.axhline(threshold, color="0.4", linestyle="--", linewidth=1)
+        for axis in time_axes:
+            axis.autoscale_view(scaley=False)
+        bottom, top = confidence_axis.get_ylim()
+        if bottom <= threshold <= top:
+            confidence_axis.axhline(threshold, color="0.4", linestyle="--", linewidth=1)
     if len(labels) == 1:
         figure.suptitle(f"Keypoint {next(iter(labels.values()))}")
     else:
         figure.suptitle("Keypoint traces")
         # Older Matplotlib releases discard legend labels starting with "_".
-        legend = x_axis.legend(x_axis.lines, [str(index) for index in labels])
+        legend_args = (x_axis.lines, [str(index) for index in labels])
+        if len(labels) > 8:
+            label_width = max(map(len, labels.values())) + 6
+            columns = min(5, max(1, 80 // label_width))
+            rows = (len(labels) + columns - 1) // columns
+            figure.set_figheight(6 + 0.25 * rows)
+            legend = figure.legend(
+                *legend_args, ncols=columns, loc="outside lower center"
+            )
+        else:
+            legend = x_axis.legend(*legend_args)
         for text, label in zip(legend.get_texts(), labels.values(), strict=True):
             text.set_text(label)
     trajectory.set(xlabel="X (px)", ylabel="Y (px)", title="Image trajectory")

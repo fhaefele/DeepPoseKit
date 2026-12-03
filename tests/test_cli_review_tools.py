@@ -714,6 +714,11 @@ class ReviewTools(unittest.TestCase):
         figure = save.call_args.args[0]
         self.addCleanup(plt.close, figure)
         for dimension, axis in enumerate(figure.axes[:3]):
+            data = values[1:6, :, dimension]
+            self.assertAlmostEqual(axis.dataLim.ymin, np.nanmin(data))
+            self.assertAlmostEqual(axis.dataLim.ymax, np.nanmax(data))
+            self.assertLessEqual(axis.get_xlim()[0], 0.5)
+            self.assertGreaterEqual(axis.get_xlim()[1], 5.5)
             self.assertEqual(len(axis.collections), 2)
             for index, expected_spans in enumerate(
                 (
@@ -745,6 +750,23 @@ class ReviewTools(unittest.TestCase):
             self.assertEqual(line.get_marker(), "o")
             self.assertEqual(line.get_linestyle(), "-")
             np.testing.assert_array_equal(line.get_xdata(), expected)
+
+    def test_trace_accepts_negative_exponents_and_extreme_finite_thresholds(self):
+        predictions = self.path / "poses.npy"
+        np.save(predictions, np.full((2, 1, 3), 0.5))
+        for threshold in ("-1e-3", "1.7e308"):
+            with self.subTest(threshold=threshold):
+                output = self.path / f"trace-{threshold}.png"
+                self.succeeds(
+                    "predictions",
+                    "trace",
+                    predictions,
+                    "--confidence-threshold",
+                    threshold,
+                    "--output",
+                    output,
+                )
+                self.assertGreater(output.stat().st_size, 0)
 
     def test_trace_selects_keypoint_lists_and_inclusive_ranges(self):
         from unittest.mock import patch
@@ -797,6 +819,34 @@ class ReviewTools(unittest.TestCase):
                 )
                 self.assertEqual(code, 1)
                 self.assertIn(message, error)
+
+    def test_trace_legend_leaves_room_for_panels_with_many_keypoints(self):
+        from unittest.mock import patch
+
+        from matplotlib import pyplot as plt
+
+        predictions = self.path / "poses.npy"
+        np.save(predictions, np.ones((3, 30, 3)))
+        with patch("deepposekit.cli.prediction_tools.display_or_save") as save:
+            self.succeeds(
+                "predictions",
+                "trace",
+                predictions,
+                "--keypoints",
+                "0-29",
+                "--output",
+                self.path / "trace.png",
+            )
+        figure = save.call_args.args[0]
+        self.addCleanup(plt.close, figure)
+        figure.canvas.draw()
+        legend = figure.legends[0]
+        self.assertEqual(len(legend.get_texts()), 30)
+        legend_bounds = legend.get_window_extent()
+        self.assertGreaterEqual(legend_bounds.ymin, figure.bbox.ymin)
+        for axis in figure.axes:
+            self.assertGreater(axis.bbox.height, 1.5 * figure.dpi)
+            self.assertGreater(axis.bbox.ymin, legend_bounds.ymax)
 
     def test_virtual_skeleton_protects_backing_relative_to_its_owner(self):
         folder = self.path / "metadata"
