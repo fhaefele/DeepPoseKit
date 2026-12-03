@@ -1,9 +1,11 @@
 """Review saved DeepPoseKit pose predictions without loading a model."""
 
 import csv
+import re
 from contextlib import closing
 from heapq import nlargest
 from itertools import chain
+from math import ceil
 from tempfile import TemporaryFile
 
 import cv2
@@ -94,6 +96,22 @@ def _keypoint(value, total, names, explicit_name):
     return index
 
 
+def _keypoint_indices(spec, total):
+    for item in spec.split(","):
+        match = re.fullmatch(r"([0-9]+)(?:\s*-\s*([0-9]+))?", item.strip())
+        if match is None:
+            raise ValueError(
+                f"Invalid keypoint list {spec!r}. Use indices or ranges such as 0-3,5."
+            )
+        first = int(match[1])
+        last = int(match[2]) if match[2] is not None else first
+        if first > last:
+            raise ValueError(f"Keypoint ranges must be ascending: {item.strip()!r}")
+        if last >= total:
+            raise ValueError(f"Keypoint index must be between 0 and {total - 1}")
+        yield from range(first, last + 1)
+
+
 def _output(args, allowed, *inputs):
     if args.output is None:
         require_display()
@@ -108,25 +126,146 @@ def _output(args, allowed, *inputs):
     )
 
 
+def _confidence_mask(confidence, threshold):
+    if confidence.dtype.kind in "iu":
+        # Rounding the cutoff up preserves an inclusive comparison on integers.
+        bounds = np.iinfo(confidence.dtype)
+        cutoff = ceil(threshold)
+        if cutoff > bounds.max:
+            return np.zeros(confidence.shape, dtype=bool)
+        return confidence >= confidence.dtype.type(max(cutoff, bounds.min))
+
+    # Compare at the precision of the parsed cutoff or better.
+    precise = confidence.astype(
+        np.result_type(confidence.dtype, np.float64), copy=False
+    )
+    rounded = precise.dtype.type(str(threshold))
+    if rounded == 0:
+        rounded_down = threshold > 0
+    else:
+        actual_num, actual_den = rounded.as_integer_ratio()
+        cutoff_num, cutoff_den = threshold.as_integer_ratio()
+        rounded_down = actual_num * cutoff_den < cutoff_num * actual_den
+    # When rounding lowered the cutoff, equality to that float must fail.
+    keep = precise > rounded if rounded_down else precise >= rounded
+    return np.isfinite(precise) & keep
+
+
+def _add_trace_legend(figure, axis, labels):
+    # Older Matplotlib releases discard legend labels starting with "_".
+    placeholders = [str(index) for index in labels]
+
+    def make_legend(target, **options):
+        legend = target.legend(axis.lines, placeholders, **options)
+        for text, label in zip(legend.get_texts(), labels.values(), strict=True):
+            text.set_text(label.replace("\r\n", "\n").replace("\r", "\n"))
+            text.set_parse_math(False)
+            text.set_usetex(False)
+        return legend
+
+    if len(labels) <= 8:
+        legend = make_legend(axis)
+        bounds = legend.get_window_extent()
+        if (
+            bounds.width <= 0.4 * figure.bbox.width
+            and bounds.height <= 0.28 * figure.bbox.height
+        ):
+            return
+        legend.remove()
+
+    longest_label = max(map(len, labels.values()))
+    columns = min(5, max(1, 80 // (longest_label + 6)))
+    legend = make_legend(figure, ncols=columns, loc="outside lower center")
+    bounds = legend.get_window_extent()
+    figure.set_size_inches(
+        max(10, bounds.width / figure.dpi + 0.25),
+        6 + bounds.height / figure.dpi + 0.25,
+    )
+
+
 def trace(args):
     predictions = _load_predictions(args.predictions)
     start, stop = _range(args, len(predictions))
     _, names = _skeleton(args.skeleton, predictions.shape[1])
-    index = _keypoint(args.keypoint, predictions.shape[1], names, args.keypoint_name)
+    total = predictions.shape[1]
+    if args.keypoint_name:
+        selected = (_keypoint(None, total, names, name) for name in args.keypoint_name)
+    elif args.keypoints:
+        selected = chain.from_iterable(
+            _keypoint_indices(spec, total) for spec in args.keypoints
+        )
+    else:
+        selected = (
+            _keypoint(value, total, names, None) for value in args.keypoint or ["0"]
+        )
+    labels = {
+        index: str(index) if names is None else names[index] for index in selected
+    }
     output = _output(args, (".png",), args.predictions, args.skeleton)
     from matplotlib import pyplot as plt
+    from matplotlib.collections import PolyCollection
 
-    x, y, confidence = predictions[start:stop, index].T
     frames = np.arange(start, stop)
+    threshold = args.confidence_threshold
     figure, grid = plt.subplots(2, 2, figsize=(10, 6), layout="constrained")
-    figure.suptitle(f"Keypoint {index if names is None else names[index]}")
-    for axis, values, label in zip(
-        grid.flat, (x, y, confidence), ("X (px)", "Y (px)", "Confidence"), strict=False
-    ):
-        axis.plot(frames, values)
+    x_axis, y_axis, confidence_axis, trajectory = grid.flat
+    time_axes = (x_axis, y_axis, confidence_axis)
+    y_axis.sharex(x_axis)
+    confidence_axis.sharex(x_axis)
+    x_axis.update_datalim([(start, 0), (stop - 1, 0)], updatey=False)
+    for axis, label in zip(time_axes, ("X (px)", "Y (px)", "Confidence"), strict=True):
         axis.set(xlabel="Frame", ylabel=label)
-    trajectory = grid[1, 1]
-    trajectory.plot(x, y)
+
+    if len(labels) <= 20:
+        palette = plt.get_cmap("tab10" if len(labels) <= 10 else "tab20")
+        colors = palette.colors[: len(labels)]
+    else:
+        colors = plt.get_cmap("turbo")(np.linspace(0.05, 0.95, len(labels)))
+
+    for (index, label), color in zip(labels.items(), colors, strict=True):
+        x, y, confidence = predictions[start:stop, index].T
+        x_axis.plot(frames, x, color=color, label=label)
+        y_axis.plot(frames, y, color=color)
+        confidence_axis.plot(frames, confidence, color=color)
+        if threshold is not None:
+            keep = _confidence_mask(confidence, threshold)
+            # Frame centers are integers. Shade each full frame, including isolated hits.
+            edges = np.flatnonzero(np.diff(keep, prepend=False, append=False))
+            if edges.size:
+                edges = edges + start - 0.5
+                starts, stops = edges[::2], edges[1::2]
+                rectangles = np.empty((len(starts), 4, 2))
+                rectangles[:, :, 0] = np.column_stack((starts, starts, stops, stops))
+                rectangles[:, :, 1] = (0, 1, 1, 0)
+                for axis in time_axes:
+                    shading = PolyCollection(
+                        rectangles,
+                        transform=axis.get_xaxis_transform(),
+                        facecolors=color,
+                        alpha=0.15,
+                        linewidths=0,
+                    )
+                    # Shading spans the plot height in axes units. Only its
+                    # horizontal edges belong in the data limits.
+                    axis.add_collection(shading, autolim=False)
+                    axis.update_datalim([(starts[0], 0), (stops[-1], 0)], updatey=False)
+            x, y = np.where(keep, (x, y), np.nan)
+        trajectory.plot(x, y, color=color, marker="o", markersize=3, linewidth=1)
+
+    if threshold is not None:
+        for axis in time_axes:
+            axis.autoscale_view(scaley=False)
+        bottom, top = confidence_axis.get_ylim()
+        guide = float(threshold)
+        if bottom <= guide <= top:
+            confidence_axis.axhline(guide, color="0.4", linestyle="--", linewidth=1)
+    if len(labels) == 1:
+        figure.suptitle(
+            f"Keypoint {next(iter(labels.values()))}", parse_math=False, usetex=False
+        )
+    else:
+        figure.suptitle("Keypoint traces")
+        _add_trace_legend(figure, x_axis, labels)
     trajectory.set(xlabel="X (px)", ylabel="Y (px)", title="Image trajectory")
     trajectory.set_aspect("equal", adjustable="datalim")
     trajectory.invert_yaxis()

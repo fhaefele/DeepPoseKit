@@ -679,6 +679,322 @@ class ReviewTools(unittest.TestCase):
                 )
                 np.testing.assert_array_equal(plot.call_args_list[0].args[2], expected)
 
+    def test_trace_shades_confident_frames_and_filters_multi_keypoint_trajectories(
+        self,
+    ):
+        from unittest.mock import patch
+
+        from matplotlib import pyplot as plt
+
+        values = np.ones((7, 2, 3))
+        values[:, 0, 0] = np.arange(7)
+        values[:, 1, 0] = 10 + np.arange(7)
+        values[:, 0, 2] = [0.9, 0.2, 0.1, 0.4, np.nan, 0.8, 0.9]
+        values[:, 1, 2] = [0.9, 0.1, 0.3, 0.5, 0.1, 0.1, 0.9]
+        predictions = self.path / "poses.npy"
+        np.save(predictions, values)
+        with patch("deepposekit.cli.prediction_tools.display_or_save") as save:
+            self.succeeds(
+                "predictions",
+                "trace",
+                predictions,
+                "--keypoint",
+                0,
+                "--keypoint",
+                1,
+                "--confidence-threshold",
+                0.2,
+                "--start",
+                1,
+                "--stop",
+                6,
+                "--output",
+                self.path / "trace.png",
+            )
+        figure = save.call_args.args[0]
+        self.addCleanup(plt.close, figure)
+        for dimension, axis in enumerate(figure.axes[:3]):
+            data = values[1:6, :, dimension]
+            self.assertAlmostEqual(axis.dataLim.ymin, np.nanmin(data))
+            self.assertAlmostEqual(axis.dataLim.ymax, np.nanmax(data))
+            self.assertLessEqual(axis.get_xlim()[0], 0.5)
+            self.assertGreaterEqual(axis.get_xlim()[1], 5.5)
+            self.assertEqual(len(axis.collections), 2)
+            for index, expected_spans in enumerate(
+                (
+                    [(0.5, 1.5), (2.5, 3.5), (4.5, 5.5)],
+                    [(1.5, 3.5)],
+                )
+            ):
+                np.testing.assert_array_equal(
+                    axis.lines[index].get_xdata(), np.arange(1, 6)
+                )
+                np.testing.assert_array_equal(
+                    axis.lines[index].get_ydata(), values[1:6, index, dimension]
+                )
+                spans = [
+                    (path.vertices[:, 0].min(), path.vertices[:, 0].max())
+                    for path in axis.collections[index].get_paths()
+                ]
+                self.assertEqual(spans, expected_spans)
+        xy = figure.axes[3]
+        self.assertEqual(len(xy.lines), 2)
+        for line, expected in zip(
+            xy.lines,
+            (
+                [1, np.nan, 3, np.nan, 5],
+                [np.nan, 12, 13, np.nan, np.nan],
+            ),
+            strict=True,
+        ):
+            self.assertEqual(line.get_marker(), "o")
+            self.assertEqual(line.get_linestyle(), "-")
+            np.testing.assert_array_equal(line.get_xdata(), expected)
+
+    def test_trace_applies_cutoff_precision_and_aligns_sparse_frame_axes(self):
+        from unittest.mock import patch
+
+        from matplotlib import pyplot as plt
+
+        predictions = self.path / "poses.npy"
+        values = np.full((5, 1, 3), 0.5, dtype=np.float32)
+        values[:, 0, 0] = [np.nan, np.nan, 2, np.nan, np.nan]
+        values[2, 0, 2] = 0.75
+        np.save(predictions, values)
+        with patch("deepposekit.cli.prediction_tools.display_or_save") as save:
+            self.succeeds(
+                "predictions",
+                "trace",
+                predictions,
+                "--confidence-threshold",
+                "0.50000001",
+                "--output",
+                self.path / "trace.png",
+            )
+        figure = save.call_args.args[0]
+        self.addCleanup(plt.close, figure)
+        limits = figure.axes[0].get_xlim()
+        self.assertLessEqual(limits[0], 0)
+        self.assertGreaterEqual(limits[1], 4)
+        for axis in figure.axes[:3]:
+            self.assertEqual(axis.get_xlim(), limits)
+            collection, = axis.collections
+            polygon, = collection.get_paths()
+            self.assertEqual(polygon.vertices[:, 0].min(), 1.5)
+            self.assertEqual(polygon.vertices[:, 0].max(), 2.5)
+        np.testing.assert_array_equal(
+            figure.axes[3].lines[0].get_ydata(), [np.nan, np.nan, 0.5, np.nan, np.nan]
+        )
+
+    def test_trace_keeps_integer_confidence_comparisons_exact(self):
+        from deepposekit.cli.prediction_tools import _confidence_mask
+
+        values = np.array([0, 1, 2**53 + 3, 2**53 + 4, 2**64 - 1], dtype=np.uint64)
+        for threshold, expected in (
+            (-1e-3, [True, True, True, True, True]),
+            (0.25, [False, True, True, True, True]),
+            (float(2**53 + 4), [False, False, False, True, True]),
+            (float(2**64), [False, False, False, False, False]),
+        ):
+            with self.subTest(threshold=threshold):
+                np.testing.assert_array_equal(
+                    _confidence_mask(values, threshold), expected
+                )
+
+    def test_trace_keeps_floating_cutoff_precision(self):
+        from decimal import Decimal
+
+        from deepposekit.cli.prediction_tools import _confidence_mask
+
+        values = np.array([0, 0.5, 1], dtype=np.float64)
+        for cutoff, expected in (
+            ("1e-400", [False, True, True]),
+            ("0.5", [False, True, True]),
+            ("0.5000000000000000001", [False, False, True]),
+        ):
+            with self.subTest(cutoff=cutoff):
+                np.testing.assert_array_equal(
+                    _confidence_mask(values, Decimal(cutoff)), expected
+                )
+
+        if np.finfo(np.longdouble).nmant > np.finfo(np.float64).nmant:
+            values = np.array(
+                ["0.5", "0.5000000000000000001", "0.5000000000000000002"],
+                dtype=np.longdouble,
+            )
+            np.testing.assert_array_equal(
+                _confidence_mask(values, Decimal("0.5000000000000000001")),
+                [False, True, True],
+            )
+
+    def test_trace_parses_uint64_cutoffs_without_rounding(self):
+        from unittest.mock import patch
+
+        from matplotlib import pyplot as plt
+
+        predictions = self.path / "poses.npy"
+        values = np.zeros((4, 1, 3), dtype=np.uint64)
+        values[:, 0, 0] = np.arange(4)
+        values[:, 0, 2] = [2**53, 2**53 + 1, 2**64 - 2, 2**64 - 1]
+        np.save(predictions, values)
+        for cutoff, expected in (
+            ("9007199254740993", [np.nan, 1, 2, 3]),
+            ("9007199254740992.1", [np.nan, 1, 2, 3]),
+            ("18446744073709551615", [np.nan, np.nan, np.nan, 3]),
+        ):
+            with self.subTest(cutoff=cutoff):
+                with patch("deepposekit.cli.prediction_tools.display_or_save") as save:
+                    self.succeeds(
+                        "predictions",
+                        "trace",
+                        predictions,
+                        "--confidence-threshold",
+                        cutoff,
+                        "--output",
+                        self.path / "trace.png",
+                    )
+                figure = save.call_args.args[0]
+                self.addCleanup(plt.close, figure)
+                np.testing.assert_array_equal(
+                    figure.axes[3].lines[0].get_xdata(), expected
+                )
+
+    def test_trace_accepts_negative_exponents_and_extreme_finite_thresholds(self):
+        predictions = self.path / "poses.npy"
+        np.save(predictions, np.full((2, 1, 3), 0.5))
+        for threshold in ("-1e-3", "1.7e308"):
+            with self.subTest(threshold=threshold):
+                output = self.path / f"trace-{threshold}.png"
+                self.succeeds(
+                    "predictions",
+                    "trace",
+                    predictions,
+                    "--confidence-threshold",
+                    threshold,
+                    "--output",
+                    output,
+                )
+                self.assertGreater(output.stat().st_size, 0)
+
+    def test_trace_selects_keypoint_lists_and_inclusive_ranges(self):
+        from unittest.mock import patch
+
+        from matplotlib import pyplot as plt
+
+        predictions = self.path / "poses.npy"
+        np.save(predictions, np.ones((2, 6, 3)))
+        skeleton = self.path / "indexed.csv"
+        skeleton.write_text(
+            "name,parent,swap\n" + "".join(f"_{i},,\n" for i in range(6))
+        )
+        output = self.path / "trace.png"
+        with patch("deepposekit.cli.prediction_tools.display_or_save") as save:
+            self.succeeds(
+                "predictions",
+                "trace",
+                predictions,
+                "--output",
+                output,
+                "--skeleton",
+                skeleton,
+                "--keypoints",
+                "5, 0-2,1",
+                "--keypoints",
+                "4-4",
+            )
+        figure = save.call_args.args[0]
+        self.addCleanup(plt.close, figure)
+        expected = ["_5", "_0", "_1", "_2", "_4"]
+        x_axis = figure.axes[0]
+        self.assertEqual([line.get_label() for line in x_axis.lines], expected)
+        self.assertEqual(
+            [label.get_text() for label in x_axis.get_legend().get_texts()], expected
+        )
+        for spec, message in (
+            ("0,,1", "Invalid keypoint list"),
+            ("3-1", "must be ascending"),
+            ("0-6", "must be between 0 and 5"),
+        ):
+            with self.subTest(spec=spec):
+                code, _, error = invoke(
+                    "predictions",
+                    "trace",
+                    predictions,
+                    "--output",
+                    output,
+                    "--keypoints",
+                    spec,
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(message, error)
+
+    def test_trace_legend_leaves_room_for_panels_with_many_keypoints(self):
+        from unittest.mock import patch
+
+        from matplotlib import pyplot as plt
+
+        predictions = self.path / "poses.npy"
+        skeleton = self.path / "wide-names.csv"
+        for count, names in (
+            (30, []),
+            (9, ["W" * 75 + str(index) for index in range(9)]),
+            (3, ["\n".join(f"ABCDEFGHIJK{index}") for index in range(3)]),
+            (2, ["head", "‱" * 24]),
+        ):
+            with self.subTest(count=count):
+                np.save(predictions, np.ones((3, count, 3)))
+                options = []
+                if names:
+                    with skeleton.open("w", newline="", encoding="utf-8") as file:
+                        writer = csv.writer(file)
+                        writer.writerow(("name", "parent", "swap"))
+                        writer.writerows((name, "", "") for name in names)
+                    options = ["--skeleton", skeleton]
+                with patch("deepposekit.cli.prediction_tools.display_or_save") as save:
+                    self.succeeds(
+                        "predictions",
+                        "trace",
+                        predictions,
+                        "--keypoints",
+                        f"0-{count - 1}",
+                        "--output",
+                        self.path / "trace.png",
+                        *options,
+                    )
+                figure = save.call_args.args[0]
+                self.addCleanup(plt.close, figure)
+                figure.canvas.draw()
+                legend = figure.legends[0]
+                self.assertEqual(len(legend.get_texts()), count)
+                bounds = legend.get_window_extent()
+                self.assertGreaterEqual(bounds.xmin, figure.bbox.xmin)
+                self.assertLessEqual(bounds.xmax, figure.bbox.xmax)
+                self.assertGreaterEqual(bounds.ymin, figure.bbox.ymin)
+                for axis in figure.axes:
+                    self.assertGreater(axis.bbox.height, 1.5 * figure.dpi)
+                    self.assertGreater(axis.bbox.ymin, bounds.ymax)
+
+    def test_trace_renders_skeleton_names_as_literal_text(self):
+        predictions = self.path / "poses.npy"
+        np.save(predictions, np.ones((3, 2, 3)))
+        skeleton = self.path / "literal-names.csv"
+        skeleton.write_text("name,parent,swap\nhead,,\nbody $\\not_a_token$,,\n")
+        for selection in ("1", "0-1"):
+            with self.subTest(selection=selection):
+                output = self.path / f"trace-{selection}.png"
+                self.succeeds(
+                    "predictions",
+                    "trace",
+                    predictions,
+                    "--skeleton",
+                    skeleton,
+                    "--keypoints",
+                    selection,
+                    "--output",
+                    output,
+                )
+                self.assertGreater(output.stat().st_size, 0)
+
     def test_virtual_skeleton_protects_backing_relative_to_its_owner(self):
         folder = self.path / "metadata"
         folder.mkdir()
