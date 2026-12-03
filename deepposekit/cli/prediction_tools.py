@@ -152,6 +152,9 @@ def trace(args):
     figure, grid = plt.subplots(2, 2, figsize=(10, 6), layout="constrained")
     x_axis, y_axis, confidence_axis, trajectory = grid.flat
     time_axes = (x_axis, y_axis, confidence_axis)
+    y_axis.sharex(x_axis)
+    confidence_axis.sharex(x_axis)
+    x_axis.update_datalim([(start, 0), (stop - 1, 0)], updatey=False)
     for axis, label in zip(time_axes, ("X (px)", "Y (px)", "Confidence"), strict=True):
         axis.set(xlabel="Frame", ylabel=label)
 
@@ -167,7 +170,11 @@ def trace(args):
         y_axis.plot(frames, y, color=color)
         confidence_axis.plot(frames, confidence, color=color)
         if threshold is not None:
-            keep = np.isfinite(confidence) & (confidence >= threshold)
+            # Compare at the precision of the parsed cutoff or better.
+            precise_confidence = confidence.astype(
+                np.result_type(confidence.dtype, np.float64), copy=False
+            )
+            keep = np.isfinite(precise_confidence) & (precise_confidence >= threshold)
             # Frame centers are integers. Shade each full frame, including isolated hits.
             edges = np.flatnonzero(np.diff(keep, prepend=False, append=False))
             if edges.size:
@@ -198,16 +205,17 @@ def trace(args):
         if bottom <= threshold <= top:
             confidence_axis.axhline(threshold, color="0.4", linestyle="--", linewidth=1)
     if len(labels) == 1:
-        figure.suptitle(f"Keypoint {next(iter(labels.values()))}")
+        figure.suptitle(
+            f"Keypoint {next(iter(labels.values()))}", parse_math=False, usetex=False
+        )
     else:
         figure.suptitle("Keypoint traces")
         # Older Matplotlib releases discard legend labels starting with "_".
         legend_args = (x_axis.lines, [str(index) for index in labels])
-        if len(labels) > 8:
-            label_width = max(map(len, labels.values())) + 6
-            columns = min(5, max(1, 80 // label_width))
-            rows = (len(labels) + columns - 1) // columns
-            figure.set_figheight(6 + 0.25 * rows)
+        longest_label = max(map(len, labels.values()))
+        outside = len(labels) > 8 or longest_label > 24
+        if outside:
+            columns = min(5, max(1, 80 // (longest_label + 6)))
             legend = figure.legend(
                 *legend_args, ncols=columns, loc="outside lower center"
             )
@@ -215,6 +223,14 @@ def trace(args):
             legend = x_axis.legend(*legend_args)
         for text, label in zip(legend.get_texts(), labels.values(), strict=True):
             text.set_text(label)
+            text.set_parse_math(False)
+            text.set_usetex(False)
+        if outside:
+            bounds = legend.get_window_extent()
+            figure.set_size_inches(
+                max(10, bounds.width / figure.dpi + 0.25),
+                6 + bounds.height / figure.dpi + 0.25,
+            )
     trajectory.set(xlabel="X (px)", ylabel="Y (px)", title="Image trajectory")
     trajectory.set_aspect("equal", adjustable="datalim")
     trajectory.invert_yaxis()
