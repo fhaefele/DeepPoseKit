@@ -139,7 +139,16 @@ def _confidence_mask(confidence, threshold):
     precise = confidence.astype(
         np.result_type(confidence.dtype, np.float64), copy=False
     )
-    return np.isfinite(precise) & (precise >= float(threshold))
+    rounded = precise.dtype.type(str(threshold))
+    if rounded == 0:
+        rounded_down = threshold > 0
+    else:
+        actual_num, actual_den = rounded.as_integer_ratio()
+        cutoff_num, cutoff_den = threshold.as_integer_ratio()
+        rounded_down = actual_num * cutoff_den < cutoff_num * actual_den
+    # When rounding lowered the cutoff, equality to that float must fail.
+    keep = precise > rounded if rounded_down else precise >= rounded
+    return np.isfinite(precise) & keep
 
 
 def _add_trace_legend(figure, axis, labels):

@@ -801,6 +801,32 @@ class ReviewTools(unittest.TestCase):
                     _confidence_mask(values, threshold), expected
                 )
 
+    def test_trace_keeps_floating_cutoff_precision(self):
+        from decimal import Decimal
+
+        from deepposekit.cli.prediction_tools import _confidence_mask
+
+        values = np.array([0, 0.5, 1], dtype=np.float64)
+        for cutoff, expected in (
+            ("1e-400", [False, True, True]),
+            ("0.5", [False, True, True]),
+            ("0.5000000000000000001", [False, False, True]),
+        ):
+            with self.subTest(cutoff=cutoff):
+                np.testing.assert_array_equal(
+                    _confidence_mask(values, Decimal(cutoff)), expected
+                )
+
+        if np.finfo(np.longdouble).nmant > np.finfo(np.float64).nmant:
+            values = np.array(
+                ["0.5", "0.5000000000000000001", "0.5000000000000000002"],
+                dtype=np.longdouble,
+            )
+            np.testing.assert_array_equal(
+                _confidence_mask(values, Decimal("0.5000000000000000001")),
+                [False, True, True],
+            )
+
     def test_trace_parses_uint64_cutoffs_without_rounding(self):
         from unittest.mock import patch
 
