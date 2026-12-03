@@ -1,6 +1,7 @@
 """DeepPoseKit command line and shell completion."""
 
 import argparse
+from decimal import Decimal, InvalidOperation
 from functools import partial
 from math import isfinite
 from pathlib import Path
@@ -42,8 +43,12 @@ def _index(value):
 
 
 def _finite_real(value):
-    number = float(value)
-    if not isfinite(number):
+    try:
+        # Keep the original precision for cutoffs applied to integer arrays.
+        number = Decimal(value)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError("expected a finite number") from None
+    if not number.is_finite() or not isfinite(number):
         raise argparse.ArgumentTypeError("expected a finite number")
     return number
 

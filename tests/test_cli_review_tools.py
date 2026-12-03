@@ -801,6 +801,38 @@ class ReviewTools(unittest.TestCase):
                     _confidence_mask(values, threshold), expected
                 )
 
+    def test_trace_parses_uint64_cutoffs_without_rounding(self):
+        from unittest.mock import patch
+
+        from matplotlib import pyplot as plt
+
+        predictions = self.path / "poses.npy"
+        values = np.zeros((4, 1, 3), dtype=np.uint64)
+        values[:, 0, 0] = np.arange(4)
+        values[:, 0, 2] = [2**53, 2**53 + 1, 2**64 - 2, 2**64 - 1]
+        np.save(predictions, values)
+        for cutoff, expected in (
+            ("9007199254740993", [np.nan, 1, 2, 3]),
+            ("9007199254740992.1", [np.nan, 1, 2, 3]),
+            ("18446744073709551615", [np.nan, np.nan, np.nan, 3]),
+        ):
+            with self.subTest(cutoff=cutoff):
+                with patch("deepposekit.cli.prediction_tools.display_or_save") as save:
+                    self.succeeds(
+                        "predictions",
+                        "trace",
+                        predictions,
+                        "--confidence-threshold",
+                        cutoff,
+                        "--output",
+                        self.path / "trace.png",
+                    )
+                figure = save.call_args.args[0]
+                self.addCleanup(plt.close, figure)
+                np.testing.assert_array_equal(
+                    figure.axes[3].lines[0].get_xdata(), expected
+                )
+
     def test_trace_accepts_negative_exponents_and_extreme_finite_thresholds(self):
         predictions = self.path / "poses.npy"
         np.save(predictions, np.full((2, 1, 3), 0.5))
@@ -881,6 +913,7 @@ class ReviewTools(unittest.TestCase):
             (30, []),
             (9, ["W" * 75 + str(index) for index in range(9)]),
             (3, ["\n".join(f"ABCDEFGHIJK{index}") for index in range(3)]),
+            (2, ["head", "‱" * 24]),
         ):
             with self.subTest(count=count):
                 np.save(predictions, np.ones((3, count, 3)))

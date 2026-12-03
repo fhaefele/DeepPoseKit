@@ -139,7 +139,39 @@ def _confidence_mask(confidence, threshold):
     precise = confidence.astype(
         np.result_type(confidence.dtype, np.float64), copy=False
     )
-    return np.isfinite(precise) & (precise >= threshold)
+    return np.isfinite(precise) & (precise >= float(threshold))
+
+
+def _add_trace_legend(figure, axis, labels):
+    # Older Matplotlib releases discard legend labels starting with "_".
+    placeholders = [str(index) for index in labels]
+
+    def make_legend(target, **options):
+        legend = target.legend(axis.lines, placeholders, **options)
+        for text, label in zip(legend.get_texts(), labels.values(), strict=True):
+            text.set_text(label.replace("\r\n", "\n").replace("\r", "\n"))
+            text.set_parse_math(False)
+            text.set_usetex(False)
+        return legend
+
+    if len(labels) <= 8:
+        legend = make_legend(axis)
+        bounds = legend.get_window_extent()
+        if (
+            bounds.width <= 0.4 * figure.bbox.width
+            and bounds.height <= 0.28 * figure.bbox.height
+        ):
+            return
+        legend.remove()
+
+    longest_label = max(map(len, labels.values()))
+    columns = min(5, max(1, 80 // (longest_label + 6)))
+    legend = make_legend(figure, ncols=columns, loc="outside lower center")
+    bounds = legend.get_window_extent()
+    figure.set_size_inches(
+        max(10, bounds.width / figure.dpi + 0.25),
+        6 + bounds.height / figure.dpi + 0.25,
+    )
 
 
 def trace(args):
@@ -215,39 +247,16 @@ def trace(args):
         for axis in time_axes:
             axis.autoscale_view(scaley=False)
         bottom, top = confidence_axis.get_ylim()
-        if bottom <= threshold <= top:
-            confidence_axis.axhline(threshold, color="0.4", linestyle="--", linewidth=1)
+        guide = float(threshold)
+        if bottom <= guide <= top:
+            confidence_axis.axhline(guide, color="0.4", linestyle="--", linewidth=1)
     if len(labels) == 1:
         figure.suptitle(
             f"Keypoint {next(iter(labels.values()))}", parse_math=False, usetex=False
         )
     else:
         figure.suptitle("Keypoint traces")
-        # Older Matplotlib releases discard legend labels starting with "_".
-        legend_args = (x_axis.lines, [str(index) for index in labels])
-        longest_label = max(map(len, labels.values()))
-        outside = (
-            len(labels) > 8
-            or longest_label > 24
-            or any("\n" in label for label in labels.values())
-        )
-        if outside:
-            columns = min(5, max(1, 80 // (longest_label + 6)))
-            legend = figure.legend(
-                *legend_args, ncols=columns, loc="outside lower center"
-            )
-        else:
-            legend = x_axis.legend(*legend_args)
-        for text, label in zip(legend.get_texts(), labels.values(), strict=True):
-            text.set_text(label)
-            text.set_parse_math(False)
-            text.set_usetex(False)
-        if outside:
-            bounds = legend.get_window_extent()
-            figure.set_size_inches(
-                max(10, bounds.width / figure.dpi + 0.25),
-                6 + bounds.height / figure.dpi + 0.25,
-            )
+        _add_trace_legend(figure, x_axis, labels)
     trajectory.set(xlabel="X (px)", ylabel="Y (px)", title="Image trajectory")
     trajectory.set_aspect("equal", adjustable="datalim")
     trajectory.invert_yaxis()
