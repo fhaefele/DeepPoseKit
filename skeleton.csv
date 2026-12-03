@@ -1,0 +1,7 @@
+name,parent,swap
+nose,,
+_left_wing,nose,right_wing
+right_wing,nose,_left_wing
+left_foot,nose,right_foot
+right_foot,nose,left_foot
+tail,nose,
