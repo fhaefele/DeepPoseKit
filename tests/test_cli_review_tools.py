@@ -786,6 +786,21 @@ class ReviewTools(unittest.TestCase):
             figure.axes[3].lines[0].get_ydata(), [np.nan, np.nan, 0.5, np.nan, np.nan]
         )
 
+    def test_trace_keeps_integer_confidence_comparisons_exact(self):
+        from deepposekit.cli.prediction_tools import _confidence_mask
+
+        values = np.array([0, 1, 2**53 + 3, 2**53 + 4, 2**64 - 1], dtype=np.uint64)
+        for threshold, expected in (
+            (-1e-3, [True, True, True, True, True]),
+            (0.25, [False, True, True, True, True]),
+            (float(2**53 + 4), [False, False, False, True, True]),
+            (float(2**64), [False, False, False, False, False]),
+        ):
+            with self.subTest(threshold=threshold):
+                np.testing.assert_array_equal(
+                    _confidence_mask(values, threshold), expected
+                )
+
     def test_trace_accepts_negative_exponents_and_extreme_finite_thresholds(self):
         predictions = self.path / "poses.npy"
         np.save(predictions, np.full((2, 1, 3), 0.5))
@@ -865,14 +880,16 @@ class ReviewTools(unittest.TestCase):
         for count, names in (
             (30, []),
             (9, ["W" * 75 + str(index) for index in range(9)]),
+            (3, ["\n".join(f"ABCDEFGHIJK{index}") for index in range(3)]),
         ):
             with self.subTest(count=count):
                 np.save(predictions, np.ones((3, count, 3)))
                 options = []
                 if names:
-                    skeleton.write_text(
-                        "name,parent,swap\n" + "".join(f"{name},,\n" for name in names)
-                    )
+                    with skeleton.open("w", newline="", encoding="utf-8") as file:
+                        writer = csv.writer(file)
+                        writer.writerow(("name", "parent", "swap"))
+                        writer.writerows((name, "", "") for name in names)
                     options = ["--skeleton", skeleton]
                 with patch("deepposekit.cli.prediction_tools.display_or_save") as save:
                     self.succeeds(

@@ -5,6 +5,7 @@ import re
 from contextlib import closing
 from heapq import nlargest
 from itertools import chain
+from math import ceil
 from tempfile import TemporaryFile
 
 import cv2
@@ -125,6 +126,22 @@ def _output(args, allowed, *inputs):
     )
 
 
+def _confidence_mask(confidence, threshold):
+    if confidence.dtype.kind in "iu":
+        # Rounding the cutoff up preserves an inclusive comparison on integers.
+        bounds = np.iinfo(confidence.dtype)
+        cutoff = ceil(threshold)
+        if cutoff > bounds.max:
+            return np.zeros(confidence.shape, dtype=bool)
+        return confidence >= confidence.dtype.type(max(cutoff, bounds.min))
+
+    # Compare at the precision of the parsed cutoff or better.
+    precise = confidence.astype(
+        np.result_type(confidence.dtype, np.float64), copy=False
+    )
+    return np.isfinite(precise) & (precise >= threshold)
+
+
 def trace(args):
     predictions = _load_predictions(args.predictions)
     start, stop = _range(args, len(predictions))
@@ -170,11 +187,7 @@ def trace(args):
         y_axis.plot(frames, y, color=color)
         confidence_axis.plot(frames, confidence, color=color)
         if threshold is not None:
-            # Compare at the precision of the parsed cutoff or better.
-            precise_confidence = confidence.astype(
-                np.result_type(confidence.dtype, np.float64), copy=False
-            )
-            keep = np.isfinite(precise_confidence) & (precise_confidence >= threshold)
+            keep = _confidence_mask(confidence, threshold)
             # Frame centers are integers. Shade each full frame, including isolated hits.
             edges = np.flatnonzero(np.diff(keep, prepend=False, append=False))
             if edges.size:
@@ -213,7 +226,11 @@ def trace(args):
         # Older Matplotlib releases discard legend labels starting with "_".
         legend_args = (x_axis.lines, [str(index) for index in labels])
         longest_label = max(map(len, labels.values()))
-        outside = len(labels) > 8 or longest_label > 24
+        outside = (
+            len(labels) > 8
+            or longest_label > 24
+            or any("\n" in label for label in labels.values())
+        )
         if outside:
             columns = min(5, max(1, 80 // (longest_label + 6)))
             legend = figure.legend(
