@@ -1,0 +1,152 @@
+"""Ordered, unaugmented StackedDenseNet training from a shared checkpoint."""
+
+from dataclasses import asdict, dataclass
+import hashlib
+from itertools import islice
+from math import isfinite, sqrt
+from pathlib import Path
+import tomllib
+import warnings
+
+import torch
+
+from .checkpoint import NativePose
+from .data import PoseData
+
+
+@dataclass(frozen=True)
+class Recipe:
+    """Flat native TOML recipe. Model and heatmap settings come from the checkpoint."""
+
+    annotations: str
+    dataset: str = "images"
+    validation_split: float = 0.1
+    random_seed: int = 1
+    batch_size: int = 2
+    validation_batch_size: int = 2
+    epochs: int = 1
+    steps_per_epoch: int | None = None
+    learning_rate: float = 0.0001
+
+    def __post_init__(self):
+        for name in ("annotations", "dataset"):
+            if not isinstance(getattr(self, name), str) or not getattr(self, name):
+                raise ValueError(f"{name} must be a nonempty string")
+        for name in ("batch_size", "validation_batch_size", "epochs", "steps_per_epoch"):
+            value = getattr(self, name)
+            if name == "steps_per_epoch" and value is None:
+                continue
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if type(self.random_seed) is not int or not 0 <= self.random_seed < 2**32:
+            raise ValueError("Invalid random_seed")
+        for value in (self.learning_rate, self.validation_split):
+            if type(value) not in (int, float) or not isfinite(value):
+                raise ValueError("Expected a finite learning rate and validation split")
+        if self.learning_rate <= 0 or not 0 <= self.validation_split < 1:
+            raise ValueError("Invalid learning rate or validation split")
+
+
+def _epoch(pose, batches, count, optimizer=None, start=0):
+    training = optimizer is not None
+    pose.network.train(training)
+    total = 0.0
+    with torch.set_grad_enabled(training):
+        for step, (images, targets) in enumerate(islice(batches, count), start + 1):
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+            targets = targets.to(pose.device)
+            outputs = pose.network(images.to(pose.device))
+            if any(y.shape != targets.shape for y in outputs):
+                raise ValueError("Model outputs and confidence map shapes disagree")
+            loss = sum(torch.nn.functional.mse_loss(y, targets) for y in outputs)
+            if not torch.isfinite(loss):
+                raise ValueError("Nonfinite StackedDenseNet loss")
+            if training:
+                loss.backward()
+                # Keras adds epsilon before Adam's second-moment bias correction.
+                group = optimizer.param_groups[0]
+                group["eps"] = 1e-7 / sqrt(1 - group["betas"][1] ** step)
+                optimizer.step()
+            total += loss.item()
+    return total / count
+
+
+def train(checkpoint, recipe, output, *, device="cpu", resume=False):
+    """Fine-tune a .keras or .pt file. Resume continues Adam at an epoch boundary."""
+    recipe = Path(recipe)
+    output = Path(output)
+    if output.suffix != ".pt" or not output.parent.is_dir():
+        raise ValueError("Expected a .pt output in an existing directory")
+    if output.exists():
+        raise FileExistsError(output)
+    raw = recipe.read_bytes()
+    options = Recipe(**tomllib.loads(raw.decode("utf-8")))
+    path = (recipe.parent / options.annotations).resolve()
+    pose = NativePose.load(checkpoint, device=device)
+    # An older .keras file can lack names learned on the first native run.
+    # Retain those constraints even for a fresh optimizer on new annotations.
+    generator = pose.metadata["train_generator_config"]
+    config = generator["config"].copy()
+    for previous in pose.runs:
+        for key in ("skeleton", "skeleton_names"):
+            value = previous["settings"][key]
+            if value is not None:
+                config.setdefault(key, value)
+    metadata = pose.metadata | {"train_generator_config": generator | {"config": config}}
+    data = PoseData(
+        path, metadata, dataset=options.dataset, shuffle=False,
+        random_seed=options.random_seed, validation_split=options.validation_split,
+    )
+    available = data.n_train // options.batch_size
+    steps = options.steps_per_epoch or available
+    validation = data.n_validation // options.validation_batch_size
+    if not 0 < steps <= available:
+        raise ValueError("Requested training steps exceed the available full batches")
+    if data.n_validation and not validation:
+        raise ValueError("Validation split has no complete validation batch")
+    if options.validation_split and not data.n_validation:
+        warnings.warn("No validation rows, skipping validation", stacklevel=2)
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    settings = asdict(options) | {
+        "annotations_sha256": digest,
+        "annotations": str(path), "steps_per_epoch": steps, "validation_steps": validation,
+        "optimizer": "Adam", "betas": [0.9, 0.999], "epsilon": 1e-7,
+        "loss": "sum_of_head_mse", "shuffle": False, "augmentation": False,
+        "train_index": data.train_index.tolist(), "validation_index": data.val_index.tolist(),
+        "skeleton": data.skeleton, "skeleton_names": data.skeleton_names,
+    }
+    optimizer = torch.optim.Adam(pose.network.parameters(), lr=options.learning_rate)
+    step = 0
+    if resume:
+        if not pose.runs or pose.optimizer_state is None:
+            raise ValueError("Resume requires a previously trained native checkpoint")
+        previous = pose.runs[-1]
+        if previous["settings"] | {"epochs": options.epochs} != settings:
+            raise ValueError("Resume requires the same data and training settings")
+        optimizer.load_state_dict(pose.optimizer_state)
+        step = previous["steps"]
+    run = {
+        "training.toml": raw, "settings": settings, "source_sha256": pose.source_sha256,
+        "resume": resume, "initial_step": step, "history": [],
+        "torch": str(torch.__version__), "device": str(pose.device),
+    }
+    for _ in range(options.epochs):
+        # Keras retains the ordered iterator across partial epochs and ends
+        # the last epoch early when the input is exhausted.
+        cursor = step % available
+        count = min(steps, available - cursor)
+        batches = data.batches(options.batch_size, start_batch=cursor)
+        metrics = {"loss": _epoch(pose, batches, count, optimizer, step), "steps": count}
+        step += count
+        if validation:
+            batches = data.batches(options.validation_batch_size, validation=True)
+            metrics["val_loss"] = _epoch(pose, batches, validation)
+        run["history"].append(metrics)
+    run["steps"] = step
+    pose.runs.append(run)
+    pose.optimizer_state = optimizer.state_dict()
+    pose.network.eval()
+    pose.save(output)
+    return pose
