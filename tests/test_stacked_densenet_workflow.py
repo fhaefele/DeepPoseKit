@@ -43,7 +43,9 @@ class StackedDenseNetWorkflowTests(unittest.TestCase):
         for size in (4, 5):
             with self.subTest(size=size):
                 values = np.arange(size, dtype=np.float32)
-                np.testing.assert_array_equal(fftshift1d(values), np.fft.fftshift(values))
+                np.testing.assert_array_equal(
+                    keras.ops.convert_to_numpy(fftshift1d(values)), np.fft.fftshift(values)
+                )
 
     def test_subpixel_reshaping_preserves_legacy_channel_order(self):
         images = np.arange(120, dtype=np.float32).reshape(1, 4, 6, 5)
@@ -58,29 +60,29 @@ class StackedDenseNetWorkflowTests(unittest.TestCase):
                     downscaled = expected.transpose(0, 3, 1, 2)
                 else:
                     source, downscaled = images, expected
-                np.testing.assert_array_equal(
-                    space_to_depth(source, 2, data_format), downscaled
-                )
-                np.testing.assert_array_equal(
-                    depth_to_space(downscaled, 2, data_format), source
-                )
+                down = space_to_depth(source, 2, data_format)
+                up = depth_to_space(downscaled, 2, data_format)
+                np.testing.assert_array_equal(keras.ops.convert_to_numpy(down), downscaled)
+                np.testing.assert_array_equal(keras.ops.convert_to_numpy(up), source)
 
     def test_resize_images_aligns_corners_and_preserves_nearest_dtype(self):
         image = torch.tensor([[[[0, 30], [60, 90]]]], dtype=torch.uint8)
         nearest = resize_images(image, 2, 2, "nearest", "channels_first")
         self.assertEqual(nearest.dtype, torch.uint8)
         np.testing.assert_array_equal(
-            nearest[0, 0],
+            keras.ops.convert_to_numpy(nearest[0, 0]),
             [[0, 0, 30, 30], [0, 0, 30, 30], [60, 60, 90, 90], [60, 60, 90, 90]],
         )
         for method in ("bilinear", "bicubic"):
             resized = resize_images(
                 image.permute(0, 2, 3, 1), 2, 2, method, "channels_last"
             )
-            np.testing.assert_allclose(resized[0, ::3, ::3, 0], image[0, 0])
+            np.testing.assert_allclose(
+                keras.ops.convert_to_numpy(resized[0, ::3, ::3, 0]), image[0, 0]
+            )
         bilinear = resize_images(image, 2, 2, "bilinear", "channels_first")
         np.testing.assert_allclose(
-            bilinear[0, 0],
+            keras.ops.convert_to_numpy(bilinear[0, 0]),
             [[0, 10, 20, 30], [20, 30, 40, 50], [40, 50, 60, 70], [60, 70, 80, 90]],
             atol=1e-5,
         )
