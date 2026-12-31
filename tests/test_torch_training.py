@@ -3,7 +3,12 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import numpy as np
+from fixtures.backbone_reference import create_annotations
+
 from deepposekit.cli.training import read_training_config
+from deepposekit.io import DataGenerator, TrainingGenerator
+from deepposekit.utils.keypoints import draw_confidence_maps
 
 
 class TorchTrainingConfigTests(unittest.TestCase):
@@ -46,3 +51,24 @@ class TorchTrainingConfigTests(unittest.TestCase):
 
     def test_conversion_can_reuse_a_tensorflow_recipe(self):
         self.read(steps="2", callbacks='["TensorBoard"]', for_weights=True)
+
+    def test_confidence_targets_are_cast_after_scaling_before_replication(self):
+        path = self.config.with_suffix(".h5")
+        create_annotations(path)
+        annotations = DataGenerator(str(path))
+        for use_graph in (False, True):
+            with self.subTest(use_graph=use_graph):
+                training = TrainingGenerator(
+                    annotations, use_graph=use_graph, shuffle=False, graph_scale=0.3
+                )
+                images, points = annotations[[0, 1]]
+                expected = draw_confidence_maps(
+                    images, points, training.graph, training.output_shape,
+                    use_graph, training.output_sigma,
+                ) * 255
+                if use_graph:
+                    expected[..., training.n_keypoints:] *= training.graph_scale
+                _, (first, second) = training(n_outputs=2, batch_size=2)[0]
+                self.assertIs(first, second)
+                self.assertEqual(first.dtype, np.float32)
+                np.testing.assert_array_equal(first, expected.astype(np.float32))

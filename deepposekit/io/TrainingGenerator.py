@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from keras.config import floatx
 from keras.utils import PyDataset
 import imgaug.augmenters as iaa
 
@@ -303,6 +304,9 @@ class TrainingGenerator(PyDataset):
             y *= 255
             if self.use_graph:
                 y[..., self.n_keypoints :] *= self.graph_scale
+            # Keep the drawing and scaling precision, then cast once before
+            # Keras transfers a target for each output to the training device.
+            y = y.astype(floatx(), copy=False)
         if self.n_outputs > 1:
             y = (y,) * self.n_outputs
 
