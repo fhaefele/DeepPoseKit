@@ -10,6 +10,7 @@ from deepposekit.io import TrainingGenerator
 from deepposekit.io.BaseGenerator import BaseGenerator
 from deepposekit.models import DeepLabCut, load_model
 from deepposekit.models._checkpoint import assign_legacy_weights, normalize_legacy_graph
+from deepposekit.models.layers.deeplabcut import ImageNetPreprocess
 
 import keras
 
@@ -39,6 +40,20 @@ class MemoryAnnotations(BaseGenerator):
 
 
 class DeepLabCutWorkflowTests(unittest.TestCase):
+    def test_preprocessing_preserves_reusable_rgb_tensor_and_gradients(self):
+        import torch
+
+        for network in ("mobilenetv2", "densenet121", "xception", "resnet50"):
+            with self.subTest(network=network):
+                layer = ImageNetPreprocess(network)
+                frames = keras.ops.full((1, 2, 2, 3), 255.0).requires_grad_()
+                original = frames.detach().clone()
+                result = layer(frames)
+                torch.testing.assert_close(layer(frames), result)
+                torch.testing.assert_close(frames, original)
+                result.sum().backward()
+                self.assertTrue(torch.isfinite(frames.grad).all())
+
     def test_original_encoders_and_stride_heads_on_cpu(self):
         backbones = (
             "resnet50",

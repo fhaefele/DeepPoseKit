@@ -111,6 +111,10 @@ def _preprocess_symbolic_input(x, data_format, mode, **kwargs):
         Preprocessed tensor.
     """
 
+    # Keras normalizes Torch tensors in place in both scaled RGB modes.
+    # Caffe mode already builds a new BGR tensor.
+    if mode in {"tf", "torch"} and backend.backend() == "torch":
+        x = keras.ops.copy(x)
     return _keras_preprocess_input(x, data_format=data_format, mode=mode)
 
 

@@ -21,10 +21,10 @@ from __future__ import absolute_import
 from __future__ import division
 from __future__ import print_function
 
-from keras.applications.imagenet_utils import preprocess_input
 from keras.layers import Layer
 from keras.saving import register_keras_serializable
 
+from deepposekit.models.layers.imagenet_utils import preprocess_input
 from deepposekit.models.layers.imagenet_resnet import MODELS as RESNET_MODELS
 from deepposekit.models.layers.imagenet_mobile import MODELS as MOBILE_MODELS
 from deepposekit.models.layers.imagenet_densenet import MODELS as DENSENET_MODELS
