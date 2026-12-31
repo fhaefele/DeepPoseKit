@@ -177,6 +177,10 @@ class ReviewTools(unittest.TestCase):
         some = self.succeeds("imgaug", "toml", "SomeOf")
         (entry,) = tomllib.loads(some)["generator"]["augmenter"]
         self.assertEqual(entry["name"], "SomeOf")
+        (choice,) = build_augmenters(data, [entry])
+        sample = np.zeros((32, 32, 1), dtype=np.uint8)
+        changed = choice(image=sample.copy())
+        self.assertTrue(np.all(changed == 10) or np.all(changed == 20))
         with self.assertRaisesRegex(ValueError, "axis must be"):
             build_augmenters(data, [{"name": "FlipAxis", "axis": 2, "p": 1.0}])
 

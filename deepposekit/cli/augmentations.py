@@ -18,6 +18,7 @@ _EXAMPLES = {
         "factor": 0.5,
         "foreground": [{"name": "GaussianBlur", "sigma": 0.5}],
     },
+    "SomeOf": {"n": 1, "children": [{"name": "Add", "value": 10}, {"name": "Add", "value": 20}]},
     "Sometimes": {"p": 0.5, "then_list": [{"name": "Affine", "rotate": 5}]},
     "FlipAxis": {"axis": 1, "p": 0.5},
     "GaussianBlur": {"sigma": 0.5},
