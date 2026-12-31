@@ -21,7 +21,7 @@ classifiers = [
 dependencies = [
     "argcomplete>=3.5,<4",
     "h5py",
-    "imaug @ git+https://github.com/fhaefele/imaug.git@aae67b11e42d3c380ebccb30d1f7a481598b8f7d",
+    "imaug @ git+https://github.com/imaug/imaug.git@341df6f98589171b389d707e94116ab9a97c43d8",
     "keras==3.15.1",
     "matplotlib",
     # Use the same NumPy version range as the GSOR imgaug baseline.

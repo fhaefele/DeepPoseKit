@@ -158,7 +158,7 @@ gpu = [
 requires-dist = [
     { name = "argcomplete", specifier = ">=3.5,<4" },
     { name = "h5py" },
-    { name = "imaug", git = "https://github.com/fhaefele/imaug.git?rev=aae67b11e42d3c380ebccb30d1f7a481598b8f7d" },
+    { name = "imaug", git = "https://github.com/imaug/imaug.git?rev=341df6f98589171b389d707e94116ab9a97c43d8" },
     { name = "keras", specifier = "==3.15.1" },
     { name = "matplotlib" },
     { name = "numpy", specifier = ">=1.26,<2" },
@@ -267,20 +267,19 @@ wheels = [
 
 [[package]]
 name = "imagecorruptions-imaug"
-version = "1.1.5"
+version = "1.1.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numba" },
     { name = "numpy" },
-    { name = "opencv-python" },
     { name = "pillow" },
     { name = "scikit-image" },
     { name = "scipy" },
     { name = "setuptools" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/2b/a5/df801f1d282284faec34b04d444c35328765bef955960821916f1c34ec48/imagecorruptions_imaug-1.1.5.tar.gz", hash = "sha256:b55edda9f6eead3ee4ba8956cc65122ab47a9b71605bfe0f74d3bc9ee04ae955", size = 2099554, upload-time = "2026-07-15T07:55:35.416Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/26/39/6f53d40e1b01716f5fe1fc72f63674df419af89492c64e460ae29dfd34ff/imagecorruptions_imaug-1.1.6.tar.gz", hash = "sha256:10783274934757c1ece9749f3e93168e6fbe8df60937e9236213a1572987aced", size = 2100573, upload-time = "2026-12-09T21:24:57.746Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9f/ee/7773d05989636353522015216bbb95b05de321947805f099a4f53479c282/imagecorruptions_imaug-1.1.5-py3-none-any.whl", hash = "sha256:aed6ab43c24f70d7b36a7823991ec28f233062eb96ca968b9c56c9c166cd103c", size = 2095938, upload-time = "2026-07-15T07:55:33.591Z" },
+    { url = "https://files.pythonhosted.org/packages/e1/ce/f265ddf415f6c91b17df83689d7ad4eb61e00f38f581e4ab6708bdea98bb/imagecorruptions_imaug-1.1.6-py3-none-any.whl", hash = "sha256:d886d74765fb3bcb15198990a24dcf3ebddcb800f4a934e919790412c4d03647", size = 2096375, upload-time = "2026-12-09T21:24:56.069Z" },
 ]
 
 [[package]]
@@ -298,14 +297,13 @@ wheels = [
 
 [[package]]
 name = "imaug"
-version = "0.4.4.dev0"
-source = { git = "https://github.com/fhaefele/imaug.git?rev=aae67b11e42d3c380ebccb30d1f7a481598b8f7d#aae67b11e42d3c380ebccb30d1f7a481598b8f7d" }
+version = "0.4.4.dev1"
+source = { git = "https://github.com/imaug/imaug.git?rev=341df6f98589171b389d707e94116ab9a97c43d8#341df6f98589171b389d707e94116ab9a97c43d8" }
 dependencies = [
     { name = "imagecorruptions-imaug" },
     { name = "imageio" },
     { name = "matplotlib" },
     { name = "numpy" },
-    { name = "opencv-python" },
     { name = "pillow" },
     { name = "scikit-image" },
     { name = "scipy" },
