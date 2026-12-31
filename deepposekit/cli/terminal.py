@@ -103,6 +103,10 @@ class TerminalParser(argparse.ArgumentParser):
         super().__init__(
             *args, formatter_class=HelpFormatter, allow_abbrev=False, **kwargs
         )
+        # Argparse's default matcher omits negative numbers written with an exponent.
+        self._negative_number_matcher = re.compile(
+            r"^-(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$"
+        )
         self.add_argument(
             "--color",
             choices=COLORS,
