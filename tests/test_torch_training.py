@@ -1,14 +1,67 @@
+import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import numpy as np
+import torch
 from fixtures.backbone_reference import create_annotations
 
-from deepposekit.cli.training import read_training_config
+from deepposekit._runtime import torch_runtime
+from deepposekit.cli.training import _training_runtime, read_training_config
 from deepposekit.io import DataGenerator, TrainingGenerator
 from deepposekit.utils.keypoints import draw_confidence_maps
+
+
+class TrainingRuntimeTests(unittest.TestCase):
+    def test_cpu_and_mps_do_not_query_cuda(self):
+        with patch("torch.cuda", spec_set=[]), patch("torch.backends", spec_set=[]):
+            for name in ("cpu", "mps:0"):
+                runtime = torch_runtime(torch.device(name))
+                self.assertIs(type(runtime["pytorch"]), str)
+                self.assertEqual(
+                    runtime,
+                    {
+                        "python": sys.version.split()[0],
+                        "pytorch": str(torch.__version__),
+                        "device": name,
+                    },
+                )
+
+    def test_cuda_uses_training_device_and_per_operation_precision(self):
+        device = torch.device("cuda:2")
+        with (
+            patch("torch.cuda.get_device_name", return_value="GPU") as name,
+            patch(
+                "torch.cuda.get_per_process_memory_fraction", return_value=0.4
+            ) as fraction,
+            patch("torch.version.cuda", "12.8"),
+            patch("torch.backends") as backends,
+        ):
+            for conv, matmul, flags in (
+                ("tf32", "none", {"cudnn": True, "matmul": False}),
+                ("none", "ieee", {"cudnn": False, "matmul": False}),
+                ("ieee", "tf32", {"cudnn": False, "matmul": True}),
+            ):
+                backends.cudnn.conv.fp32_precision = conv
+                backends.cuda.matmul.fp32_precision = matmul
+                runtime = torch_runtime(device)
+                self.assertEqual(runtime["tf32"], flags)
+        name.assert_called_with(device)
+        fraction.assert_called_with(device)
+        self.assertEqual(runtime["device"], "cuda:2")
+        self.assertEqual(runtime["gpu_name"], "GPU")
+        self.assertEqual(runtime["cuda_build_version"], "12.8")
+        self.assertEqual(runtime["per_process_memory_fraction"], 0.4)
+        self.assertEqual(json.loads(json.dumps(runtime)), runtime)
+
+    @patch("keras.config.backend", return_value="tensorflow")
+    def test_other_keras_backends_do_not_require_torch_parameters(self, _):
+        runtime = _training_runtime(object())
+        self.assertEqual(runtime["keras_backend"], "tensorflow")
+        self.assertNotIn("pytorch", runtime)
 
 
 class TorchTrainingConfigTests(unittest.TestCase):

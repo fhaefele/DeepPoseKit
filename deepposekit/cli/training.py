@@ -20,6 +20,7 @@ import keras
 import numpy as np
 
 from deepposekit import callbacks
+from deepposekit._runtime import torch_runtime
 from deepposekit.cli.augmentations import build_augmenters
 from deepposekit.cli.components import (
     builtin_class,
@@ -602,6 +603,16 @@ def _learning_rate(network):
     return float(keras.ops.convert_to_numpy(network.optimizer.learning_rate))
 
 
+def _training_runtime(network):
+    backend = keras.config.backend()
+    runtime = {"keras": keras.__version__, "keras_backend": backend}
+    if backend == "torch":
+        runtime.update(torch_runtime(next(network.parameters()).device))
+    else:
+        runtime["python"] = sys.version.split()[0]
+    return runtime
+
+
 class _TrainingRecord(keras.callbacks.Callback):
     """Record resolved settings and epoch-end rates for full checkpoints."""
 
@@ -626,6 +637,7 @@ class _TrainingRecord(keras.callbacks.Callback):
             }
         self.settings = {
             "schema_version": 1,
+            "runtime": _training_runtime(model.train_model),
             "config_path": str(config.source),
             "working_directory": str(config.working_directory),
             "data": {

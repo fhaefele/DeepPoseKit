@@ -316,6 +316,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(int(trained.train_model.optimizer.iterations), 1)
 
     def test_training_recipe_extracts_exact_toml_and_resolved_settings(self):
+        import keras
+
         config = self.path / "recipe.toml"
         source = (
             self.config.read_text()
@@ -366,6 +368,12 @@ class WorkflowTests(unittest.TestCase):
             parse_constant=lambda value: self.fail(f"Invalid JSON number: {value}"),
         )
         self.assertEqual(settings["working_directory"], str(Path.cwd()))
+        runtime = settings["runtime"]
+        self.assertEqual(runtime["keras"], keras.__version__)
+        self.assertEqual(runtime["keras_backend"], keras.config.backend())
+        if keras.config.backend() == "torch":
+            device = next(self.model.train_model.parameters()).device
+            self.assertEqual(runtime["device"], str(device))
         self.assertEqual(settings["data"]["path"], str(self.annotations))
         self.assertEqual(settings["data"]["dataset"], "images")
         self.assertEqual(settings["data"]["preprocessing"], "camera LUT + CLAHE")
@@ -490,17 +498,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(report["per_keypoint_mean_px"]), 2)
 
     def test_compiled_prediction_reuses_one_graph_and_keeps_short_batch(self):
-        import torch
+        import torch._inductor
 
-        # Exercise export and full graph capture without compiling native
-        # kernels on every CI worker.
-        compile_graph = torch.compile
+        # A plain FX interpreter would accept in-place operations that fail
+        # during Inductor's graph validation. Exercise the real compiler.
         output = self.path / "compiled.npy"
         with patch(
-            "torch.compile",
-            side_effect=lambda graph, **kwargs: compile_graph(
-                graph, backend="eager", **kwargs
-            ),
+            "torch._inductor.compile", wraps=torch._inductor.compile,
         ) as compile_model:
             status, _, errors = invoke(
                 "predict", self.checkpoint, self.video, output,

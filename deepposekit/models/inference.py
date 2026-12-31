@@ -10,7 +10,17 @@ def compile_prediction(pose, batch_size):
         raise ValueError("--compile requires the Keras PyTorch backend")
     import torch
 
-    network = pose.train_model
+    class HeatmapHead(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.network = pose.train_model
+
+        def forward(self, images):
+            outputs = self.network(images, training=False)
+            if isinstance(outputs, (list, tuple)):
+                outputs = outputs[-1]
+            return (outputs,)
+
     decoder = pose.predict_model.layers[-1]
     compiled = None
 
@@ -26,15 +36,15 @@ def compile_prediction(pose, batch_size):
             np.ascontiguousarray(frames), dtype=pose.inputs.dtype
         )
         if compiled is None:
-            # Export removes Keras Python dispatch from the compiled region.
-            # Inductor can then optimize across adjacent layout conversions.
-            graph = torch.export.export(
-                network, (inputs,), kwargs={"training": False}, strict=False
-            )
-            compiled = torch.compile(graph.module(), fullgraph=True)
-        heatmaps = compiled(inputs, training=False)
-        if isinstance(heatmaps, (list, tuple)):
-            heatmaps = heatmaps[-1]
+            # Export already produced a complete FX graph. Compiling it
+            # directly avoids tracing large generated Python functions a
+            # second time through Dynamo, which can crash for deep stacks.
+            graph = torch.export.export(HeatmapHead(), (inputs,), strict=False)
+            # Functionalize Keras's in-place operations (e.g. BatchNorm's
+            # rsqrt_) while retaining the original high-level operators.
+            functional = graph.run_decompositions({})
+            compiled = torch._inductor.compile(functional.module(), [inputs])
+        (heatmaps,) = compiled(inputs)
         return keras.ops.convert_to_numpy(decoder(heatmaps))
 
     return predict
