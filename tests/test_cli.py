@@ -473,6 +473,40 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(report["frames"], 5)
         self.assertEqual(len(report["per_keypoint_mean_px"]), 2)
 
+    def test_compiled_prediction_reuses_one_graph_and_keeps_short_batch(self):
+        import torch
+
+        # Exercise export and full graph capture without compiling native
+        # kernels on every CI worker.
+        compile_graph = torch.compile
+        output = self.path / "compiled.npy"
+        with patch(
+            "torch.compile",
+            side_effect=lambda graph, **kwargs: compile_graph(
+                graph, backend="eager", **kwargs
+            ),
+        ) as compile_model:
+            status, _, errors = invoke(
+                "predict", self.checkpoint, self.video, output,
+                "--gray", "--batch-size", 2, "--compile",
+            )
+        self.assertEqual(status, 0, errors)
+        compile_model.assert_called_once()
+        expected = self.model.predict(self.images, batch_size=2, verbose=0)
+        np.testing.assert_allclose(np.load(output), expected, atol=1e-6)
+
+    def test_compile_failure_leaves_existing_predictions_intact(self):
+        output = self.path / "retained.npy"
+        np.save(output, [1])
+        with patch("torch.export.export", side_effect=RuntimeError("export failed")):
+            status, _, errors = invoke(
+                "predict", self.checkpoint, self.video, output,
+                "--gray", "--batch-size", 2, "--compile", "--overwrite",
+            )
+        self.assertEqual(status, 1)
+        self.assertIn("export failed", errors)
+        np.testing.assert_array_equal(np.load(output), [1])
+
     def test_predict_explicit_files_with_one_model_load(self):
         other = self.path / "other recording.avi"
         other.write_bytes(self.video.read_bytes())

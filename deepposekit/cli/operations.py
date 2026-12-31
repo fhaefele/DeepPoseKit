@@ -398,32 +398,43 @@ def _prediction_jobs(args, module, streams):
     return jobs
 
 
-def predict_batch(model, frames, number, batch_size):
+def batch_predictor(model, args):
     shape = tuple(model.predict_model.input_shape[1:])
-    if (
-        not isinstance(frames, np.ndarray)
-        or frames.ndim != 4
-        or not 1 <= len(frames) <= batch_size
-        or frames.shape[1:] != shape
-        or frames.dtype.kind not in "uif"
-    ):
-        actual = getattr(frames, "shape", None)
-        raise ValueError(
-            f"Batch {number} has invalid images {actual}. Expected up to {batch_size} frames of shape {shape}."
-        )
-    return np.asarray(model.predict_on_batch(frames), dtype=np.float32)
+    batch_size = args.batch_size
+    predict = model.predict_on_batch
+    if args.compile:
+        from deepposekit.models.inference import compile_prediction
+
+        predict = compile_prediction(model, batch_size)
+
+    def predict_batch(frames, number):
+        if (
+            not isinstance(frames, np.ndarray)
+            or frames.ndim != 4
+            or not 1 <= len(frames) <= batch_size
+            or frames.shape[1:] != shape
+            or frames.dtype.kind not in "uif"
+        ):
+            actual = getattr(frames, "shape", None)
+            raise ValueError(
+                f"Batch {number} has invalid images {actual}. Expected up to {batch_size} frames of shape {shape}."
+            )
+        return np.asarray(predict(frames), dtype=np.float32)
+
+    return predict_batch
 
 
-def _predict_recording(args, source, output, opener, model):
+def _predict_recording(args, source, output, opener, predict_batch):
     count = 0
     result_shape = None
     with TemporaryFile(dir=output.parent) as spool:
         with prediction_reader(args, source, opener) as batches:
             input_file(source)
-            if model is None:
+            if predict_batch is None:
                 model = load_model(args.checkpoint, compile=False)
+                predict_batch = batch_predictor(model, args)
             for number, frames in enumerate(batches, 1):
-                predicted = predict_batch(model, frames, number, args.batch_size)
+                predicted = predict_batch(frames, number)
                 if (
                     predicted.ndim != 3
                     or predicted.shape[0] != len(frames)
@@ -453,18 +464,20 @@ def _predict_recording(args, source, output, opener, model):
                 )
                 spool.seek(0)
                 copyfileobj(spool, result)
-    return model
+    return predict_batch
 
 
 def predict(args):
-    model = None
+    predict_batch = None
     with custom_reader_module(args.custom_reader) as module:
         streams = _prediction_streams(module, args.custom_reader_args or [])
         for source, output, name, opener in _prediction_jobs(args, module, streams):
             if args.output_dir is not None:
                 output.parent.mkdir(parents=True, exist_ok=True)
             try:
-                model = _predict_recording(args, source, output, opener, model)
+                predict_batch = _predict_recording(
+                    args, source, output, opener, predict_batch
+                )
             except Exception as error:
                 if args.output_dir is None:
                     raise
@@ -551,12 +564,11 @@ def evaluate(args):
     data = DataGenerator(str(args.annotations), dataset=args.dataset)
     model = load_model(args.checkpoint, compile=False)
     check_checkpoint_skeleton(model, data, label="Holdout")
+    predict_batch = batch_predictor(model, args)
     errors = []
     for start in range(0, len(data), args.batch_size):
         indices = range(start, min(start + args.batch_size, len(data)))
-        predicted = predict_batch(
-            model, data.get_images(indices), len(errors) + 1, args.batch_size
-        )[..., :2]
+        predicted = predict_batch(data.get_images(indices), len(errors) + 1)[..., :2]
         actual = data.get_keypoints(indices)
         if actual.shape != predicted.shape:
             raise ValueError("Checkpoint and holdout have different keypoint counts")

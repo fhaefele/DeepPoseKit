@@ -135,7 +135,7 @@ deepposekit dataset append labeled.h5 --source clip.avi --gray --frames frames.c
 Suggest labels for unreviewed keypoints.
 
 ```text
-deepposekit dataset prelabel [-h] [--color {auto,always,never}] --model MODEL --output OUTPUT [--dataset DATASET] [--batch-size BATCH_SIZE] [--overwrite] annotations
+deepposekit dataset prelabel [-h] [--color {auto,always,never}] --model MODEL --output OUTPUT [--dataset DATASET] [--batch-size BATCH_SIZE] [--compile] [--overwrite] annotations
 ```
 
 | Argument or flags | Required | Default | Description |
@@ -147,6 +147,7 @@ deepposekit dataset prelabel [-h] [--color {auto,always,never}] --model MODEL --
 | `--output` | Yes | — | Annotation file with suggestions. |
 | `--dataset` | No | `"images"` | Image dataset key (default: images). |
 | `--batch-size` | No | `8` | Frames per batch (default: 8). |
+| `--compile` | No | `false` | Compile full batches with PyTorch for long runs. Short batches run eagerly. |
 | `--overwrite` | No | `false` | Replace an existing output. |
 
 
@@ -467,7 +468,7 @@ deepposekit train training.toml
 Measure keypoint error on labeled frames.
 
 ```text
-deepposekit evaluate [-h] [--color {auto,always,never}] [--output OUTPUT] [--dataset DATASET] [--batch-size BATCH_SIZE] [--overwrite] checkpoint annotations
+deepposekit evaluate [-h] [--color {auto,always,never}] [--output OUTPUT] [--dataset DATASET] [--batch-size BATCH_SIZE] [--compile] [--overwrite] checkpoint annotations
 ```
 
 | Argument or flags | Required | Default | Description |
@@ -479,6 +480,7 @@ deepposekit evaluate [-h] [--color {auto,always,never}] [--output OUTPUT] [--dat
 | `--output` | No | — | Write metrics to JSON. |
 | `--dataset` | No | `"images"` | Image dataset key (default: images). |
 | `--batch-size` | No | `8` | Frames per batch (default: 8). |
+| `--compile` | No | `false` | Compile full batches with PyTorch for long runs. Short batches run eagerly. |
 | `--overwrite` | No | `false` | Replace an existing output. |
 
 
@@ -493,7 +495,7 @@ deepposekit evaluate model.keras holdout.h5 --output metrics.json
 Write keypoint predictions for recordings.
 
 ```text
-deepposekit predict [-h] [--color {auto,always,never}] [--output-dir OUTPUT_DIR] [--recursive] [--batch-size BATCH_SIZE] [--overwrite] [--gray] [--custom-reader CUSTOM_READER] [--custom-reader-args ...] checkpoint PATH [PATH ...]
+deepposekit predict [-h] [--color {auto,always,never}] [--output-dir OUTPUT_DIR] [--recursive] [--batch-size BATCH_SIZE] [--compile] [--overwrite] [--gray] [--custom-reader CUSTOM_READER] [--custom-reader-args ...] checkpoint PATH [PATH ...]
 ```
 
 | Argument or flags | Required | Default | Description |
@@ -505,6 +507,7 @@ deepposekit predict [-h] [--color {auto,always,never}] [--output-dir OUTPUT_DIR]
 | `--output-dir` | No | — | Write one .npy per recording and reader stream under this directory. |
 | `--recursive` | No | `false` | Include subfolders of input directories. |
 | `--batch-size` | No | `8` | Frames per batch (default: 8). |
+| `--compile` | No | `false` | Compile full batches with PyTorch for long runs. Short batches run eagerly. |
 | `--overwrite` | No | `false` | Replace an existing output. |
 | `--gray` | No | `false` | Read grayscale frames. |
 | `--custom-reader` | No | — | Python file with a create_reader factory. |

@@ -16,11 +16,11 @@ import numpy as np
 from deepposekit.cli.operations import (
     annotation_summary,
     atomic_output,
+    batch_predictor,
     check_checkpoint_skeleton,
     frame_batches,
     input_file,
     output_file,
-    predict_batch,
 )
 from deepposekit.io import DataGenerator, initialize_dataset
 from deepposekit.io.utils import initialize_skeleton
@@ -471,6 +471,7 @@ def prelabel(args):
     data = DataGenerator(str(args.annotations), dataset=args.dataset, mode="full")
     model = load_model(args.model, compile=False)
     check_checkpoint_skeleton(model, data)
+    predict_batch = batch_predictor(model, args)
     if data.image_shape != tuple(model.predict_model.input_shape[1:]):
         raise ValueError("Annotation image shape does not match the checkpoint")
     if data.keypoints_shape[0] != model.predict_model.output_shape[1]:
@@ -487,10 +488,7 @@ def prelabel(args):
                 if not rows.any():
                     continue
                 predicted = predict_batch(
-                    model,
-                    images[start:end][rows],
-                    start // args.batch_size + 1,
-                    args.batch_size,
+                    images[start:end][rows], start // args.batch_size + 1
                 )
                 if predicted.shape != (np.count_nonzero(rows), points.shape[1], 3):
                     raise ValueError(

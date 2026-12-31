@@ -54,7 +54,9 @@ runtime, and visible devices. Set `CUDA_VISIBLE_DEVICES=-1` to run on CPU.
 
 DeepPoseKit selects the PyTorch backend when imported. If your notebook
 imports Keras first, set `KERAS_BACKEND=torch` before starting Python.
-The training and prediction environments only need PyTorch.
+The default training and prediction workflows only need PyTorch. The Keras
+TensorBoard callback still requires TensorFlow. Use `CSVLogger` to log metrics
+without TensorFlow. PyTorch training supports one step per execution.
 
 ## Command line
 
@@ -298,6 +300,11 @@ annotation geometry. The [weights-only Python example](#import-legacy-stackedden
 lists the architecture options for the public fly checkpoint. Prediction accepts
 both full legacy checkpoints and modern `.keras` files. The output is a NumPy
 array of `(frames, keypoints, 3)` with `(x, y, confidence)` in input frame order.
+
+For long recordings, try `--compile` on `predict`, `evaluate`, or `dataset prelabel`.
+PyTorch compiles the heatmap network on the first full batch and reuses it
+across recordings in the same command. Short batches run eagerly. Compilation
+can take longer than processing a short video, so it is off by default.
 
 A custom reader can add preprocessing or read another recording format.
 The runnable [videoreader.py example](examples/videoreader.py) uses

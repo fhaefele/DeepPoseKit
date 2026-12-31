@@ -93,6 +93,14 @@ def make_parser(
             help="Frames per batch (default: 8).",
         )
 
+    def inference_options(subparser):
+        batch_option(subparser)
+        subparser.add_argument(
+            "--compile",
+            action="store_true",
+            help="Compile full batches with PyTorch for long runs. Short batches run eagerly.",
+        )
+
     def reader_options(subparser, configure=None):
         subparser.add_argument(
             "--gray", action="store_true", help="Read grayscale frames."
@@ -246,7 +254,7 @@ def make_parser(
     prelabel.add_argument(
         "--dataset", default="images", help="Image dataset key (default: images)."
     )
-    batch_option(prelabel)
+    inference_options(prelabel)
     output_options(prelabel)
 
     merge = dataset_commands.add_parser(
@@ -505,7 +513,7 @@ def make_parser(
     evaluate.add_argument(
         "--dataset", default="images", help="Image dataset key (default: images)."
     )
-    batch_option(evaluate)
+    inference_options(evaluate)
     output_options(evaluate)
 
     predict = command(
@@ -536,7 +544,7 @@ def make_parser(
         action="store_true",
         help="Include subfolders of input directories.",
     )
-    batch_option(predict)
+    inference_options(predict)
     output_options(predict)
     reader_options(predict, configure_predict)
     predict.reference_notes.append(
