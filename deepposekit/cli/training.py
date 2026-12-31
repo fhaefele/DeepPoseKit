@@ -3,6 +3,7 @@
 from contextlib import ExitStack, redirect_stdout
 from dataclasses import dataclass
 from hashlib import sha256
+from importlib.util import find_spec
 from inspect import Parameter, signature
 from math import isfinite
 import json
@@ -103,6 +104,29 @@ def _integer(value, minimum, option):
         raise ValueError(f"{option} must be an integer >= {minimum}")
 
 
+def _validate_torch_training(compile_options, fit_options):
+    steps = compile_options.get("steps_per_execution", 1)
+    if type(steps) is not int or steps != 1:
+        raise ValueError(
+            "The Keras PyTorch backend requires [compile].steps_per_execution = 1. "
+            "Set it to 1 or omit the option."
+        )
+    for name, options in named_list(
+        fit_options.get("callbacks", []), "[training].callbacks"
+    ):
+        if name == "TensorBoard":
+            if find_spec("tensorflow") is None:
+                raise ValueError(
+                    "The Keras TensorBoard callback requires TensorFlow. "
+                    "Remove it from [training].callbacks or use CSVLogger instead."
+                )
+            if options.get("profile_batch"):
+                raise ValueError(
+                    "TensorBoard profiling is unavailable with the PyTorch backend. "
+                    "Set profile_batch = 0 or omit the option."
+                )
+
+
 def read_training_config(
     path, *, for_weights=False, custom_generator=None, custom_generator_args=None
 ):
@@ -188,6 +212,8 @@ def read_training_config(
         and type(fit_options["use_multiprocessing"]) is not bool
     ):
         raise ValueError("[training].use_multiprocessing must be a boolean")
+    if not for_weights and keras.config.backend() == "torch":
+        _validate_torch_training(compile_options, fit_options)
     return TrainingConfig(
         path,
         toml,
