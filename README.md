@@ -410,6 +410,15 @@ deepposekit imgaug preview --annotations fly-annotations.h5 \
   --frame 42 --output preview.png
 ```
 
+The lock pins [upstream `imaug`](https://github.com/imaug/imaug/commit/341df6f98589171b389d707e94116ab9a97c43d8).
+Existing `imgaug` imports, CLI commands and TOML recipes still work. DeepPoseKit
+supplies `opencv-python` for both augmentation and video processing. Keep the
+original lockfile to reproduce older runs because the same seed can produce
+different images and keypoints under `imgaug` and `imaug`. On read-only installs,
+point `NUMBA_CACHE_DIR` at a writable directory if the user cache is also read-only.
+[Issue #47](https://github.com/fhaefele/DeepPoseKit/issues/47) tracks the switch
+to a release with optional OpenCV dependencies.
+
 ### Review and refine predictions
 
 ```bash

@@ -30,6 +30,22 @@ def invoke(*args):
     return code, out.getvalue(), err.getvalue()
 
 
+class AugmentationDependencies(unittest.TestCase):
+    def test_defocus_uses_the_project_opencv_install(self):
+        from imgaug import augmenters as iaa
+
+        lock = Path(__file__).resolve().parents[1] / "uv.lock"
+        packages = tomllib.loads(lock.read_text())["package"]
+        providers = {p["name"] for p in packages if p["name"].startswith("opencv-")}
+        self.assertEqual(providers, {"opencv-python"})
+        pixels = np.zeros((96, 96, 3), dtype=np.uint8)
+        pixels[32:64, 32:64] = 255
+        blurred = iaa.imgcorruptlike.DefocusBlur(severity=1)(image=pixels.copy())
+        self.assertEqual(blurred.shape, pixels.shape)
+        self.assertEqual(blurred.dtype, pixels.dtype)
+        self.assertTrue(np.any((blurred > 0) & (blurred < 255)))
+
+
 class SkeletonLoadingTests(unittest.TestCase):
     def test_dataframe_refs_keep_missing_values_and_use_row_positions(self):
         skeleton = pd.DataFrame(
@@ -158,7 +174,13 @@ class ReviewTools(unittest.TestCase):
         nested = self.succeeds("imgaug", "toml", "BlendAlpha")
         (entry,) = tomllib.loads(nested)["generator"]["augmenter"]
         self.assertEqual(entry["foreground"][0]["name"], "GaussianBlur")
-        self.assertEqual(invoke("imgaug", "toml", "SomeOf")[0], 1)
+        some = self.succeeds("imgaug", "toml", "SomeOf")
+        (entry,) = tomllib.loads(some)["generator"]["augmenter"]
+        self.assertEqual(entry["name"], "SomeOf")
+        (choice,) = build_augmenters(data, [entry])
+        sample = np.zeros((32, 32, 1), dtype=np.uint8)
+        changed = choice(image=sample.copy())
+        self.assertTrue(np.all(changed == 10) or np.all(changed == 20))
         with self.assertRaisesRegex(ValueError, "axis must be"):
             build_augmenters(data, [{"name": "FlipAxis", "axis": 2, "p": 1.0}])
 
