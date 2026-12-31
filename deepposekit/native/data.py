@@ -9,19 +9,26 @@ import torch
 from deepposekit.utils.io import epoch_order, read_skeleton_names, split_indices
 from deepposekit.utils.keypoints import graph_to_edges, training_confidence_maps
 
+from .augmentation import augment
+
 
 class PoseData:
-    """Match unaugmented TrainingGenerator batches for one checkpoint."""
+    """Build training and validation batches for one checkpoint."""
 
     def __init__(
         self, annotations, metadata, *, validation_split, random_seed, shuffle,
-        dataset="images",
+        dataset="images", augmentation=None, device="cpu",
     ):
         if not 0 <= validation_split < 1:
             raise ValueError("validation_split must be >= 0 and < 1")
         self.annotations = annotations
         self.dataset = dataset
         self.shuffle = shuffle
+        self.augmentation = (
+            None if augmentation is None or augmentation.is_identity else augmentation
+        )
+        self.device = device
+        self.random_seed = random_seed
         self._rng = np.random.RandomState(random_seed)
         config = metadata["train_generator_config"]["config"]
         self.output_shape = tuple(config["output_shape"])
@@ -56,7 +63,11 @@ class PoseData:
                 stacklevel=2,
             )
         self.graph = skeleton[:, 0]
+        self.swaps = skeleton[:, 1]
         if self.use_graph:
+            if self.augmentation is not None:
+                # A line to a missing endpoint can cross the image after a transform.
+                raise ValueError("Native augmentation requires use_graph=False")
             graph_to_edges(self.graph)
             self.graph = self.graph.astype(np.intp, copy=False)
         channels = 2 * count + 2 if self.use_graph else count
@@ -77,7 +88,7 @@ class PoseData:
     def _order(self):
         return epoch_order(self.n_train, self.n_validation, self.shuffle, self._rng)
 
-    def batches(self, batch_size, *, validation=False, start_batch=0):
+    def batches(self, batch_size, *, validation=False, start_batch=0, start_step=0):
         """Yield complete batches of NHWC images and one NHWC target for all heads."""
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
@@ -86,14 +97,26 @@ class PoseData:
         rows = self._rows[selected]
         with h5py.File(self.annotations, "r") as file:
             images, points = file[self.dataset], file["annotations"]
-            for start in range(start_batch * batch_size, len(rows) - batch_size + 1, batch_size):
+            starts = range(start_batch * batch_size, len(rows) - batch_size + 1, batch_size)
+            for step, start in enumerate(starts, start_step):
                 # h5py fancy indexing requires strictly increasing indices.
                 batch = rows[start:start + batch_size]
                 x = np.stack([images[i] for i in batch])
                 y = np.stack([points[i] for i in batch])
                 y[np.isnan(y)] = -99999
+                if self.augmentation is not None and not validation:
+                    # Normalize missing pairs before transforming so points that
+                    # genuinely move outside the frame retain their coordinates.
+                    y[(y == -1).all(axis=-1)] = -99999
+                    inputs, y = augment(
+                        x, y, self.swaps, self.augmentation,
+                        seed=self.random_seed + step, device=self.device,
+                    )
+                else:
+                    inputs = torch.from_numpy(x)
+                # Confidence maps only need image dimensions. Keep device pixels in place.
                 targets = training_confidence_maps(
                     x, y, self.graph, self.output_shape, self.use_graph,
                     self.output_sigma, self.graph_scale, dtype=np.float32,
                 )
-                yield torch.from_numpy(x), torch.from_numpy(targets)
+                yield inputs, torch.from_numpy(targets)

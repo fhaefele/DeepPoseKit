@@ -12,7 +12,8 @@ import torch
 
 from deepposekit.io import DataGenerator, TrainingGenerator
 from deepposekit.models import StackedDenseNet
-from deepposekit.native import NativePose, train, training
+from deepposekit.native import NativePose, data, train, training
+from deepposekit.native.augmentation import Augmentation
 
 import keras
 
@@ -60,17 +61,21 @@ class NativeCheckpointTests(unittest.TestCase):
         pose.save(out)
         with self.assertRaises(FileExistsError):
             pose.save(out)
+        self.recipe.write_bytes(
+            self.recipe.read_bytes() + b"steps_per_epoch = 1\n[augmentation]\nflip_probability = 1\n"
+        )
         subprocess.run(
             [sys.executable, "-c", """
 import sys
 sys.modules['keras'] = None
-from deepposekit.native import NativePose
+from deepposekit.native import NativePose, train
 import torch
 pose = NativePose.load(sys.argv[1])
 restored = NativePose.load(sys.argv[2])
 images = torch.zeros(1, 32, 32, 1)
 torch.testing.assert_close(pose.predict(images), restored.predict(images))
-""", str(self.source), str(out)],
+train(sys.argv[2], sys.argv[3], sys.argv[4])
+""", str(self.source), str(out), str(self.recipe), str(self.root / "train.pt")],
             env=os.environ | {"OMP_NUM_THREADS": "1"}, check=True,
         )
 
@@ -89,6 +94,7 @@ torch.testing.assert_close(pose.predict(images), restored.predict(images))
         self.assertEqual(runtime["device"], "cpu")
         self.assertEqual(runtime["pytorch"], str(torch.__version__))
         self.assertNotIn("keras", runtime)
+        self.assertIs(restored.runs[0]["settings"]["augmentation"], False)
         self.assertIn("val_loss", restored.runs[0]["history"][0])
         self.assertTrue(restored.optimizer_state["state"])
         torch.testing.assert_close(pose.predict(self.frames), restored.predict(self.frames))
@@ -101,6 +107,70 @@ torch.testing.assert_close(pose.predict(images), restored.predict(images))
         self.recipe.write_bytes(original + b"random_seed = 3\n")
         with self.assertRaisesRegex(ValueError, "same data"):
             train(first, self.recipe, self.root / "wrong.pt", resume=True)
+
+    def test_augmented_resume_continues_across_partial_epochs(self):
+        recipe = self.recipe.read_bytes() + b"""steps_per_epoch = 2
+random_seed = 19
+[augmentation]
+flip_probability = 0.5
+rotations = [-20, 20]
+scales = [0.8, 1.1]
+"""
+        first = self.root / "first.pt"
+        self.recipe.write_bytes(recipe)
+        with patch.object(data, "augment", wraps=data.augment) as augment:
+            train(self.source, self.recipe, first)
+            self.recipe.write_bytes(b"epochs = 2\n" + recipe)
+            resumed = train(first, self.recipe, self.root / "second.pt", resume=True)
+        self.assertEqual([c.kwargs["seed"] for c in augment.call_args_list], list(range(19, 24)))
+        self.assertEqual(resumed.runs[0]["settings"]["augmentation"], {
+            "flip_probability": 0.5, "rotations": (-20, 20), "scales": (0.8, 1.1),
+            "algorithm_version": 1, "seed_policy": "random_seed + zero-based optimizer step",
+        })
+        self.recipe.write_bytes(b"epochs = 3\n" + recipe)
+        full = train(self.source, self.recipe, self.root / "full.pt")
+        history = [epoch for run in resumed.runs for epoch in run["history"]]
+        self.assertEqual(history, full.runs[0]["history"])
+        torch.testing.assert_close(
+            full.network.state_dict(), resumed.network.state_dict(), rtol=0, atol=0,
+        )
+        torch.testing.assert_close(full.optimizer_state, resumed.optimizer_state, rtol=0, atol=0)
+        self.recipe.write_bytes(recipe.replace(b"0.8", b"0.9"))
+        with self.assertRaisesRegex(ValueError, "same data"):
+            train(first, self.recipe, self.root / "rejected.pt", resume=True)
+
+    def test_flip_transforms_images_and_targets_only_during_training(self):
+        with h5py.File(self.labels, "r+") as file:
+            file["annotations"][:, 0] = [-1, -1]
+        metadata = NativePose.load(self.source).metadata
+        options = dict(validation_split=0.25, random_seed=1, shuffle=False)
+        flip = Augmentation(flip_probability=1)
+        plain = data.PoseData(self.labels, metadata, **options)
+        flipped = data.PoseData(self.labels, metadata, augmentation=flip, **options)
+        torch.testing.assert_close(
+            list(plain.batches(2, validation=True)), list(flipped.batches(2, validation=True))
+        )
+        images, targets = next(flipped.batches(2))
+        expected = torch.from_numpy(self.frames[plain.train_index[:2]]).flip(2)
+        torch.testing.assert_close(images, expected)
+        self.assertEqual(targets[..., 1].count_nonzero(), 0)
+        # Right keypoint at (9,10) moves to channel 0 at (22,10).
+        expected_maps = data.training_confidence_maps(
+            expected, np.tile([[[22., 10.], [-99999., -99999.]]], (2, 1, 1)),
+            plain.graph, plain.output_shape, False, plain.output_sigma, plain.graph_scale,
+            dtype=np.float32,
+        )
+        np.testing.assert_array_equal(targets.numpy(), expected_maps)
+        metadata["train_generator_config"]["config"]["use_graph"] = True
+        with self.assertRaisesRegex(ValueError, "use_graph=False"):
+            data.PoseData(self.labels, metadata, augmentation=flip, **options)
+
+    def test_bad_augmentation_recipe_is_rejected(self):
+        base = self.recipe.read_bytes()
+        for bad in (b"augmentation = true", b"[augmentation]\nunknown = 1",
+                    b"[augmentation]\nrotations = 10", b"[augmentation]\nscales = [0]"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                training.Recipe.from_toml(base + bad)
 
     def test_partial_epochs_continue_at_next_batch_across_resume(self):
         full = train(self.source, self.recipe, self.root / "full.pt")

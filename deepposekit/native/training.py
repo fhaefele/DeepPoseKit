@@ -1,4 +1,4 @@
-"""Ordered, unaugmented StackedDenseNet training from a shared checkpoint."""
+"""Ordered StackedDenseNet training from a shared checkpoint."""
 
 from contextlib import closing
 from dataclasses import asdict, dataclass
@@ -14,13 +14,14 @@ import torch
 
 from deepposekit._runtime import torch_runtime
 
+from .augmentation import Augmentation
 from .checkpoint import NativePose
 from .data import PoseData
 
 
 @dataclass(frozen=True)
 class Recipe:
-    """Flat native TOML recipe. Model and heatmap settings come from the checkpoint."""
+    """Native TOML recipe. Model and heatmap settings come from the checkpoint."""
 
     annotations: str
     dataset: str = "images"
@@ -31,6 +32,19 @@ class Recipe:
     epochs: int = 1
     steps_per_epoch: int | None = None
     learning_rate: float = 0.0001
+    augmentation: Augmentation | None = None
+
+    @classmethod
+    def from_toml(cls, raw):
+        config = tomllib.loads(raw.decode("utf-8"))
+        if "augmentation" in config:
+            if not isinstance(config["augmentation"], dict):
+                raise ValueError("augmentation must be a TOML table")
+            try:
+                config["augmentation"] = Augmentation(**config["augmentation"])
+            except TypeError as error:
+                raise ValueError(f"Invalid augmentation settings: {error}") from error
+        return cls(**config)
 
     def __post_init__(self):
         for name in ("annotations", "dataset"):
@@ -85,7 +99,7 @@ def train(checkpoint, recipe, output, *, device="cpu", resume=False):
     if output.exists():
         raise FileExistsError(output)
     raw = recipe.read_bytes()
-    options = Recipe(**tomllib.loads(raw.decode("utf-8")))
+    options = Recipe.from_toml(raw)
     path = (recipe.parent / options.annotations).resolve()
     pose = NativePose.load(checkpoint, device=device)
     # An older .keras file can lack names learned on the first native run.
@@ -107,6 +121,7 @@ def train(checkpoint, recipe, output, *, device="cpu", resume=False):
         data = PoseData(
             stream, metadata, dataset=options.dataset, shuffle=False,
             random_seed=options.random_seed, validation_split=options.validation_split,
+            augmentation=options.augmentation, device=pose.device,
         )
         _check_annotations(path, initial)
         _fit(pose, data, path, digest, options, raw, resume)
@@ -140,10 +155,16 @@ def _fit(pose, data, path, digest, options, raw, resume):
         "annotations_sha256": digest,
         "annotations": str(path), "steps_per_epoch": steps, "validation_steps": validation,
         "optimizer": "Adam", "betas": [0.9, 0.999], "epsilon": 1e-7,
-        "loss": "sum_of_head_mse", "shuffle": False, "augmentation": False,
+        "loss": "sum_of_head_mse", "shuffle": False,
         "train_index": data.train_index.tolist(), "validation_index": data.val_index.tolist(),
         "skeleton": data.skeleton, "skeleton_names": data.skeleton_names,
     }
+    if options.augmentation is None:
+        # Keep the original settings format for unaugmented native checkpoints.
+        settings["augmentation"] = False
+    else:
+        settings["augmentation"]["algorithm_version"] = 1
+        settings["augmentation"]["seed_policy"] = "random_seed + zero-based optimizer step"
     optimizer = torch.optim.Adam(pose.network.parameters(), lr=options.learning_rate)
     step = 0
     if resume:
@@ -168,7 +189,9 @@ def _fit(pose, data, path, digest, options, raw, resume):
         count = min(steps, available - cursor)
         # Close HDF5 before its backing stream, even if a failed step leaves
         # the suspended generator referenced by a traceback.
-        with closing(data.batches(options.batch_size, start_batch=cursor)) as batches:
+        with closing(
+            data.batches(options.batch_size, start_batch=cursor, start_step=step)
+        ) as batches:
             metrics = {"loss": _epoch(pose, batches, count, optimizer, step), "steps": count}
         step += count
         if validation:
