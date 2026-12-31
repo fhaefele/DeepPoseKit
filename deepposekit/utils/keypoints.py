@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import cv2
-import imgaug as ia
 import numpy as np
 
 MACHINE_EPSILON = np.finfo(np.float64).eps
@@ -189,6 +188,8 @@ def training_confidence_maps(
 
 def numpy_to_imgaug(image, keypoints):
     """Returns imgaug keypoints"""
+    import imgaug as ia
+
     keypoints_list = []
     for keypoint in keypoints:
         keypoints_list.append(ia.Keypoint(x=keypoint[0], y=keypoint[1]))
