@@ -7,7 +7,9 @@ import numpy as np
 import torch
 
 from deepposekit.utils.io import epoch_order, read_skeleton_names, split_indices
-from deepposekit.utils.keypoints import graph_to_edges, training_confidence_maps
+from deepposekit.utils.keypoints import (
+    graph_to_edges, normalize_missing_keypoints, training_confidence_maps,
+)
 
 
 class PoseData:
@@ -91,7 +93,7 @@ class PoseData:
                 batch = rows[start:start + batch_size]
                 x = np.stack([images[i] for i in batch])
                 y = np.stack([points[i] for i in batch])
-                y[np.isnan(y)] = -99999
+                y = normalize_missing_keypoints(y)
                 targets = training_confidence_maps(
                     x, y, self.graph, self.output_shape, self.use_graph,
                     self.output_sigma, self.graph_scale, dtype=np.float32,
