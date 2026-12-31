@@ -117,7 +117,7 @@ def draw_graph(keypoints, height, width, output_shape, graph, sigma=1, linewidth
                 )
                 resized = cv2.resize(blurred, (out_width, out_height)) + MACHINE_EPSILON
                 edge_confidence[..., jdx] = resized
-        edge_confidence = edge_confidence[..., 1:]
+        edge_confidence = edge_confidence[..., lines >= 0]
         edge_confidence_list.append(edge_confidence)
         confidence[..., idx] = edge_confidence.sum(-1)
     edge_confidence = np.concatenate(edge_confidence_list, -1)

@@ -5,7 +5,7 @@ import numpy as np
 
 from deepposekit.augment import FlipAxis
 from deepposekit.io import BaseGenerator, TrainingGenerator
-from deepposekit.utils.keypoints import normalize_missing_keypoints
+from deepposekit.utils.keypoints import draw_graph, normalize_missing_keypoints
 
 
 class _Annotations(BaseGenerator):
@@ -25,6 +25,34 @@ class _Annotations(BaseGenerator):
 
 
 class MissingKeypointTests(unittest.TestCase):
+    def test_rebuilt_keypoints_cannot_silently_discard_missing_markers(self):
+        def rebuild(points, random_state, parents, hooks):
+            return [
+                type(item).from_xy_array(item.to_xy_array(), shape=item.shape)
+                for item in points
+            ]
+
+        with self.assertRaisesRegex(ValueError, "missing keypoint markers"):
+            TrainingGenerator(
+                _Annotations(), validation_split=0.5,
+                augmenter=iaa.Lambda(func_keypoints=rebuild),
+            )
+
+    def test_mask_blend_cannot_swap_missing_and_visible_coordinates(self):
+        blend = iaa.BlendAlphaElementwise(
+            1.0, foreground=FlipAxis(_Annotations.swap_index, axis=1, p=1.0)
+        )
+        with self.assertRaisesRegex(ValueError, "outside the blend"):
+            TrainingGenerator(_Annotations(), validation_split=0.5, augmenter=blend)
+
+    def test_graph_keeps_visible_first_child_when_root_is_last(self):
+        points = normalize_missing_keypoints([[1, 1], [-1, -1], [8, 8]])
+        graph = draw_graph(points, 16, 16, (16, 16), np.array([2, 2, -1]))
+        self.assertEqual(graph.shape, (16, 16, 3))
+        self.assertGreater(graph[..., 1].max(), 0)
+        np.testing.assert_array_equal(graph[..., 0], graph[..., 1])
+        np.testing.assert_array_equal(graph[..., 2], 0)
+
     def test_normalize_missing_pairs_without_mutating_cropped_points(self):
         points = np.array([
             [-1, -1], [np.nan, 2], [4, np.inf], [-99999, 2], [-1, 2], [-2, -3]
