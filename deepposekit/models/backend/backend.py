@@ -18,7 +18,7 @@ from keras.backend import standardize_dtype
 from keras.config import floatx
 
 from deepposekit.models.backend.utils import gaussian_kernel_2d, normalize_data_format
-from deepposekit.models.backend.registration import _upsampled_registration
+from deepposekit.models.backend.registration import _Registration
 
 __all__ = [
     "resize_images",
@@ -114,37 +114,22 @@ def find_maxima(x, coordinate_scale=1, confidence_scale=255.0, data_format=None)
         raise ValueError("Invalid data_format:", data_format)
 
 
-def _find_subpixel_maxima(
-    x, kernel_size, sigma, upsample_factor, coordinate_scale=1.0, confidence_scale=1.0
-):
-
-    kernel = gaussian_kernel_2d(kernel_size, sigma)
-    kernel = ops.expand_dims(kernel, 0)
-
-    x_shape = ops.shape(x)
-    rows = x_shape[1]
-    cols = x_shape[2]
-
-    max_vals = ops.max(ops.reshape(x, [-1, rows * cols]), axis=1)
-    max_vals = ops.reshape(max_vals, [-1, 1]) / confidence_scale
-
+def _subpixel_reference(rows, cols, kernel_size, sigma, upsample_factor):
+    kernel = ops.expand_dims(gaussian_kernel_2d(kernel_size, sigma), 0)
     row_pad = rows // 2 - kernel_size // 2
     col_pad = cols // 2 - kernel_size // 2
     padding = [[0, 0], [row_pad, row_pad - 1], [col_pad, col_pad - 1]]
-    kernel = ops.pad(kernel, padding)
+    return _Registration(ops.pad(kernel, padding), upsample_factor)
 
-    row_center = row_pad + (kernel_size // 2)
-    col_center = col_pad + (kernel_size // 2)
-    center = ops.stack([row_center, col_center])
-    center = ops.expand_dims(center, 0)
-    center = ops.cast(center, dtype="float32")
 
-    shifts = _upsampled_registration(x, kernel, upsample_factor)
-    shifts = center - shifts
-    shifts *= coordinate_scale
+def _decode_subpixel(x, reference, coordinate_scale, confidence_scale):
+    batch, channels, rows, cols = ops.shape(x)
+    x = ops.reshape(x, [batch * channels, rows, cols])
+    max_vals = ops.max(ops.reshape(x, [-1, rows * cols]), axis=1)
+    max_vals = ops.reshape(max_vals, [-1, 1]) / confidence_scale
+    shifts = (reference.center - reference.shifts(x)) * coordinate_scale
     maxima = ops.concatenate([ops.flip(shifts, axis=-1), max_vals], -1)
-
-    return maxima
+    return ops.reshape(maxima, [batch, channels, 3])
 
 
 def find_subpixel_maxima(
@@ -165,36 +150,13 @@ def find_subpixel_maxima(
     # Raises
         ValueError: if `data_format` is neither `"channels_last"` or `"channels_first"`.
     """
-    if data_format == "channels_first":
-        x = ops.transpose(x, [0, 2, 3, 1])
-        x_shape = ops.shape(x)
-        batch = x_shape[0]
-        row = x_shape[1]
-        col = x_shape[2]
-        channels = x_shape[3]
+    if data_format == "channels_last":
         x = ops.transpose(x, [0, 3, 1, 2])
-        x = ops.reshape(x, [batch * channels, row, col])
-        x = _find_subpixel_maxima(
-            x, kernel_size, sigma, upsample_factor, coordinate_scale, confidence_scale
-        )
-        x = ops.reshape(x, [batch, channels, 3])
-        return x
-    elif data_format == "channels_last":
-        x_shape = ops.shape(x)
-        batch = x_shape[0]
-        row = x_shape[1]
-        col = x_shape[2]
-        channels = x_shape[3]
-        x = ops.transpose(x, [0, 3, 1, 2])
-        x = ops.reshape(x, [batch * channels, row, col])
-        x = _find_subpixel_maxima(
-            x, kernel_size, sigma, upsample_factor, coordinate_scale, confidence_scale
-        )
-        x = ops.reshape(x, [batch, channels, 3])
-
-        return x
-    else:
+    elif data_format != "channels_first":
         raise ValueError("Invalid data_format:", data_format)
+    rows, cols = ops.shape(x)[2:]
+    reference = _subpixel_reference(rows, cols, kernel_size, sigma, upsample_factor)
+    return _decode_subpixel(x, reference, coordinate_scale, confidence_scale)
 
 
 def _preprocess_conv2d_input(x, data_format):

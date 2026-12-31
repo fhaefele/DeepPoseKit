@@ -22,47 +22,57 @@ from deepposekit.models.backend.utils import fft2d, fftshift1d, find_maxima, iff
 __all__ = ["_upsampled_registration"]
 
 
-def _dft_kernel(length, region, upsample_factor, offsets):
+def _dft_grid(length, upsample_factor):
     frequency = fftshift1d(ops.arange(length, dtype="float32")) - ops.cast(
         length // 2, "float32"
     )
-    samples = ops.arange(region, dtype="float32") - offsets[:, None]
-    phase = samples[:, :, None] * frequency
     scale = ops.cast(length * upsample_factor, "complex64")
-    return ops.exp((-2j * math.pi / scale) * ops.cast(phase, "complex64"))
+    return frequency, -2j * math.pi / scale
 
 
-def _upsampled_dft(data, region, upsample_factor, offsets):
-    """Sample a small upsampled Fourier region without a zero-padded FFT."""
-    _, rows, cols = ops.shape(data)
-    row_kernel = _dft_kernel(rows, region, upsample_factor, offsets[:, 0])
-    col_kernel = _dft_kernel(cols, region, upsample_factor, offsets[:, 1])
-    return ops.matmul(
-        ops.matmul(row_kernel, data), ops.transpose(col_kernel, (0, 2, 1))
-    )
+def _dft_kernel(grid, samples, offsets):
+    frequency, scale = grid
+    phase = (samples - offsets[:, None])[:, :, None] * frequency
+    return ops.exp(scale * ops.cast(phase, "complex64"))
+
+
+class _Registration:
+    """Reference spectrum and sampling grids shared by a batch of heatmaps."""
+
+    def __init__(self, src_image, upsample_factor):
+        _, rows, cols = ops.shape(src_image)
+        self.spectrum = fft2d(src_image)
+        self.shape = ops.stack((ops.cast(rows, "float32"), ops.cast(cols, "float32")))
+        self.center = ops.floor(self.shape / 2.0)
+        self.upsample_factor = upsample_factor
+        region = math.ceil(upsample_factor * 1.5)
+        self.dftshift = region // 2
+        self.normalization = ops.cast(rows * cols * upsample_factor**2, "complex64")
+        self.samples = ops.arange(region, dtype="float32")
+        self.row_grid = _dft_grid(rows, upsample_factor)
+        self.col_grid = _dft_grid(cols, upsample_factor)
+
+    def _upsampled_dft(self, data, offsets):
+        """Sample a small upsampled Fourier region without a zero-padded FFT."""
+        row_kernel = _dft_kernel(self.row_grid, self.samples, offsets[:, 0])
+        col_kernel = _dft_kernel(self.col_grid, self.samples, offsets[:, 1])
+        return ops.matmul(
+            ops.matmul(row_kernel, data), ops.transpose(col_kernel, (0, 2, 1))
+        )
+
+    def shifts(self, target_image):
+        image_product = self.spectrum * ops.conj(fft2d(target_image))
+        shifts = find_maxima(ops.abs(ifft2d(image_product)))
+        shifts = ops.where(shifts > self.center, shifts - self.shape, shifts)
+        factor = self.upsample_factor
+        shifts = ops.round(shifts * factor) / factor
+
+        offsets = self.dftshift - shifts * factor
+        upsampled_dft = self._upsampled_dft(ops.conj(image_product), offsets)
+        cross_correlation = ops.abs(ops.conj(upsampled_dft) / self.normalization)
+        maxima = find_maxima(cross_correlation) - self.dftshift
+        return shifts + maxima / factor
 
 
 def _upsampled_registration(target_image, src_image, upsample_factor):
-    _, rows, cols = ops.shape(src_image)
-    src_freq = fft2d(src_image)
-    target_freq = fft2d(target_image)
-
-    shape = ops.stack((ops.cast(rows, "float32"), ops.cast(cols, "float32")))
-    image_product = src_freq * ops.conj(target_freq)
-    cross_correlation = ifft2d(image_product)
-
-    shifts = find_maxima(ops.abs(cross_correlation))
-    shifts = ops.where(shifts > ops.floor(shape / 2.0), shifts - shape, shifts)
-    shifts = ops.round(shifts * upsample_factor) / upsample_factor
-
-    region = math.ceil(upsample_factor * 1.5)
-    dftshift = region // 2
-    normalization = ops.cast(rows * cols * upsample_factor**2, "complex64")
-    offsets = dftshift - shifts * upsample_factor
-
-    upsampled_dft = _upsampled_dft(
-        ops.conj(image_product), region, upsample_factor, offsets
-    )
-    cross_correlation = ops.abs(ops.conj(upsampled_dft) / normalization)
-    maxima = find_maxima(cross_correlation) - dftshift
-    return shifts + maxima / upsample_factor
+    return _Registration(src_image, upsample_factor).shifts(target_image)
