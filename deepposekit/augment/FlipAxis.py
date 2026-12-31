@@ -15,6 +15,8 @@
 
 import numpy as np
 from deepposekit.io.BaseGenerator import BaseGenerator
+from deepposekit.io.TrainingGenerator import _MissingKeypoint
+from imgaug.augmenters.blend import BlendAlphaMask
 from imgaug.augmenters import meta
 from imgaug import parameters as iap
 
@@ -108,9 +110,20 @@ class FlipAxis(meta.Augmenter):
                         for kp in kpsoi.keypoints:
                             kp.x = (width-1) - kp.x
                     swapped = kpsoi.keypoints.copy()
+                    # Mask blends select coordinates independently but keep
+                    # the original keypoint objects, losing any marker swap.
+                    masked = any(isinstance(parent, BlendAlphaMask) for parent in parents)
                     for r in range(len(kpsoi.keypoints)):
                         idx = self.swap_index[r]
                         if idx >= 0:
+                            if masked and (
+                                isinstance(swapped[r], _MissingKeypoint)
+                                != isinstance(swapped[idx], _MissingKeypoint)
+                            ):
+                                raise ValueError(
+                                    "FlipAxis cannot swap missing and visible keypoints "
+                                    "inside a mask blend. Apply it outside the blend."
+                                )
                             kpsoi.keypoints[r] = swapped[idx]
 
         return batch
