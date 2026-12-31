@@ -12,7 +12,45 @@ from fixtures.backbone_reference import create_annotations
 from deepposekit._runtime import torch_runtime
 from deepposekit.cli.training import _training_runtime, read_training_config
 from deepposekit.io import DataGenerator, TrainingGenerator
+from deepposekit.models import LEAP
 from deepposekit.utils.keypoints import draw_confidence_maps
+
+import keras
+
+
+class TorchPrefetchTests(unittest.TestCase):
+    def test_prefetch_trains_on_every_example_once_per_shuffled_epoch(self):
+        keras.utils.set_random_seed(17)
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "annotations.h5"
+            frames = create_annotations(path)
+            training = TrainingGenerator(
+                DataGenerator(str(path)), downsample_factor=0, use_graph=False,
+                shuffle=True, random_seed=17,
+            )
+            model = LEAP(training, filters=4)
+            model.compile("adam", "mse")
+            seen = []
+            train_step = model.train_model.train_step
+
+            def record_step(data):
+                # Count only batches consumed by the optimizer, not queue reads.
+                seen[-1].append(int(data[0][0, 0, 0, 0]))
+                return train_step(data)
+
+            epochs = keras.callbacks.LambdaCallback(
+                on_epoch_begin=lambda epoch, logs: seen.append([])
+            )
+            with patch.object(model.train_model, "train_step", record_step):
+                model.fit(
+                    batch_size=1, n_workers=2, epochs=3, shuffle=False,
+                    callbacks=[epochs], verbose=0,
+                )
+
+        # The fixture has a unique first pixel for each frame.
+        self.assertEqual(len(seen), 3)
+        for samples in seen:
+            self.assertCountEqual(samples, frames[:, 0, 0, 0].tolist())
 
 
 class TrainingRuntimeTests(unittest.TestCase):
