@@ -21,6 +21,7 @@ class NativeDataTests(unittest.TestCase):
             file["camera"] = np.broadcast_to(rows[:, None, None, None], (10, 32, 32, 1))
             file["annotations"] = np.tile([[[8.0, 9.0], [16.0, 17.0]]], (10, 1, 1))
             file["annotations"][2, 1] = np.nan
+            file["annotations"][4, 0] = [-1., -1.]
             file["annotated"] = np.ones((10, 2), dtype=bool)
             file["annotated"][1, 0] = False
             file["skeleton"] = [[-1, 1], [0, 0]]
@@ -68,6 +69,11 @@ class NativeDataTests(unittest.TestCase):
                             self.assertEqual(targets.dtype, torch.float32)
                             np.testing.assert_array_equal(images.numpy(), x)
                             np.testing.assert_array_equal(targets.numpy(), y)
+                            for frame, target in zip(images, targets):
+                                if frame[0, 0, 0] == 4:
+                                    self.assertEqual(target[..., 0].count_nonzero(), 0)
+                                if frame[0, 0, 0] == 2:
+                                    self.assertEqual(target[..., 1].count_nonzero(), 0)
 
     def test_incompatible_annotations_are_rejected_before_training(self):
         config = self.generator().get_config()

@@ -150,6 +150,11 @@ scales = [0.8, 1.1]
         torch.testing.assert_close(
             list(plain.batches(2, validation=True)), list(flipped.batches(2, validation=True))
         )
+        for options_for_batch in (plain, flipped, data.PoseData(
+            self.labels, metadata, augmentation=Augmentation(), **options
+        )):
+            _, validation = next(options_for_batch.batches(2, validation=True))
+            self.assertEqual(validation[..., 0].count_nonzero(), 0)
         images, targets = next(flipped.batches(2))
         expected = torch.from_numpy(self.frames[plain.train_index[:2]]).flip(2)
         torch.testing.assert_close(images, expected)

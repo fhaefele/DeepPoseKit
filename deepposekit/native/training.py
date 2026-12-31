@@ -181,6 +181,7 @@ def _fit(pose, data, path, digest, options, raw, resume):
         "training.toml": raw, "settings": settings, "source_sha256": pose.source_sha256,
         "resume": resume, "initial_step": step, "history": [],
         "runtime": torch_runtime(pose.device),
+        "missing_keypoints": "nonfinite, -99999 or (-1, -1) before transforms",
     }
     for _ in range(options.epochs):
         # Keras retains the ordered iterator across partial epochs and ends

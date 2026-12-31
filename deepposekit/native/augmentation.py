@@ -7,6 +7,8 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from deepposekit.utils.keypoints import missing_keypoints
+
 
 def _finite(value):
     return type(value) in (int, float) and isfinite(value)
@@ -105,11 +107,7 @@ def augment(images, points, swaps, options, *, seed, device):
     if permutation is not None:
         result[flip] = result[flip][:, permutation]
     # Cropping can leave legitimate landmarks just outside the image.
-    missing = (
-        ~np.isfinite(result).all(-1)
-        | (result == -1).all(-1)
-        | (result == -99999).any(-1)
-    )
+    missing = missing_keypoints(result)
     rows, cols = np.nonzero(active[:, None] & ~missing)
     result[rows, cols] = center + np.einsum(
         "bij,bj->bi", forward[rows], result[rows, cols] - center

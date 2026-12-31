@@ -7,7 +7,9 @@ import numpy as np
 import torch
 
 from deepposekit.utils.io import epoch_order, read_skeleton_names, split_indices
-from deepposekit.utils.keypoints import graph_to_edges, training_confidence_maps
+from deepposekit.utils.keypoints import (
+    graph_to_edges, normalize_missing_keypoints, training_confidence_maps,
+)
 
 from .augmentation import augment
 
@@ -103,11 +105,8 @@ class PoseData:
                 batch = rows[start:start + batch_size]
                 x = np.stack([images[i] for i in batch])
                 y = np.stack([points[i] for i in batch])
-                y[np.isnan(y)] = -99999
+                y = normalize_missing_keypoints(y)
                 if self.augmentation is not None and not validation:
-                    # Normalize missing pairs before transforming so points that
-                    # genuinely move outside the frame retain their coordinates.
-                    y[(y == -1).all(axis=-1)] = -99999
                     inputs, y = augment(
                         x, y, self.swaps, self.augmentation,
                         seed=self.random_seed + step, device=self.device,
