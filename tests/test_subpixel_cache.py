@@ -12,6 +12,14 @@ import keras
 
 
 class SubpixelCacheTests(unittest.TestCase):
+    def test_inference_warmup_allows_later_gradients(self):
+        layer = subpixel.SubpixelMaxima2D(3, 1.3, 10)
+        images = keras.ops.ones((1, 12, 16, 2)).requires_grad_()
+        with torch.inference_mode():
+            layer(images)
+        layer(images)[..., 2].sum().backward()
+        self.assertTrue(torch.isfinite(images.grad).all())
+
     def test_reference_is_reused_across_batches_only_with_matching_geometry(self):
         for data_format in ("channels_first", "channels_last"):
             with self.subTest(data_format=data_format):

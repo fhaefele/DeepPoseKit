@@ -95,7 +95,12 @@ class SubpixelMaxima2D(Layer):
         cached = self._reference_cache
         if cached is not None and cached[0] == key:
             return cached[1]
-        reference = _subpixel_reference(*parameters)
+        # A later grad-enabled call must be able to save these constants
+        # even if the first batch was decoded under inference_mode().
+        import torch
+
+        with torch.inference_mode(False):
+            reference = _subpixel_reference(*parameters)
         self._reference_cache = (key, reference)
         return reference
 
