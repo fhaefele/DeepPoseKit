@@ -1,9 +1,11 @@
 """Ordered, unaugmented StackedDenseNet training from a shared checkpoint."""
 
+from contextlib import closing
 from dataclasses import asdict, dataclass
 import hashlib
 from itertools import islice
 from math import isfinite, sqrt
+import os
 from pathlib import Path
 import tomllib
 import warnings
@@ -96,10 +98,35 @@ def train(checkpoint, recipe, output, *, device="cpu", resume=False):
             if value is not None:
                 config.setdefault(key, value)
     metadata = pose.metadata | {"train_generator_config": generator | {"config": config}}
-    data = PoseData(
-        path, metadata, dataset=options.dataset, shuffle=False,
-        random_seed=options.random_seed, validation_split=options.validation_split,
-    )
+    # Pin the same file for the digest, split, and every training and validation
+    # pass. Reopening its pathname could silently switch datasets between epochs.
+    with path.open("rb") as stream:
+        initial = os.fstat(stream.fileno())
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        stream.seek(0)
+        data = PoseData(
+            stream, metadata, dataset=options.dataset, shuffle=False,
+            random_seed=options.random_seed, validation_split=options.validation_split,
+        )
+        _check_annotations(path, initial)
+        _fit(pose, data, path, digest, options, raw, resume)
+        _check_annotations(path, initial)
+    pose.save(output)
+    return pose
+
+
+def _check_annotations(path, initial):
+    current = path.stat()
+    if (
+        not os.path.samestat(initial, current)
+        or initial.st_size != current.st_size
+        or initial.st_mtime_ns != current.st_mtime_ns
+        or initial.st_ctime_ns != current.st_ctime_ns
+    ):
+        raise ValueError("Annotations changed during training")
+
+
+def _fit(pose, data, path, digest, options, raw, resume):
     available = data.n_train // options.batch_size
     steps = options.steps_per_epoch or available
     validation = data.n_validation // options.validation_batch_size
@@ -108,9 +135,7 @@ def train(checkpoint, recipe, output, *, device="cpu", resume=False):
     if data.n_validation and not validation:
         raise ValueError("Validation split has no complete validation batch")
     if options.validation_split and not data.n_validation:
-        warnings.warn("No validation rows, skipping validation", stacklevel=2)
-    with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        warnings.warn("No validation rows, skipping validation", stacklevel=3)
     settings = asdict(options) | {
         "annotations_sha256": digest,
         "annotations": str(path), "steps_per_epoch": steps, "validation_steps": validation,
@@ -141,12 +166,14 @@ def train(checkpoint, recipe, output, *, device="cpu", resume=False):
         # the last epoch early when the input is exhausted.
         cursor = step % available
         count = min(steps, available - cursor)
-        batches = data.batches(options.batch_size, start_batch=cursor)
-        metrics = {"loss": _epoch(pose, batches, count, optimizer, step), "steps": count}
+        # Close HDF5 before its backing stream, even if a failed step leaves
+        # the suspended generator referenced by a traceback.
+        with closing(data.batches(options.batch_size, start_batch=cursor)) as batches:
+            metrics = {"loss": _epoch(pose, batches, count, optimizer, step), "steps": count}
         step += count
         if validation:
-            batches = data.batches(options.validation_batch_size, validation=True)
-            metrics["val_loss"] = _epoch(pose, batches, validation)
+            with closing(data.batches(options.validation_batch_size, validation=True)) as batches:
+                metrics["val_loss"] = _epoch(pose, batches, validation)
         run["history"].append(metrics)
     # A finite last loss does not guarantee a finite final update, particularly
     # without validation. Check the model and all Adam slots before publishing.
@@ -159,5 +186,3 @@ def train(checkpoint, recipe, output, *, device="cpu", resume=False):
     pose.runs.append(run)
     pose.optimizer_state = optimizer.state_dict()
     pose.network.eval()
-    pose.save(output)
-    return pose

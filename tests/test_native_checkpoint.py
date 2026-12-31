@@ -4,6 +4,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import h5py
 import numpy as np
@@ -11,7 +12,7 @@ import torch
 
 from deepposekit.io import DataGenerator, TrainingGenerator
 from deepposekit.models import StackedDenseNet
-from deepposekit.native import NativePose, train
+from deepposekit.native import NativePose, train, training
 
 import keras
 
@@ -112,6 +113,41 @@ torch.testing.assert_close(pose.predict(images), restored.predict(images))
         resumed = train(part, self.recipe, self.root / "resumed.pt", resume=True)
         self.assertEqual([r["steps"] for r in resumed.runs], [2, 3])
         torch.testing.assert_close(full.network.state_dict(), resumed.network.state_dict())
+
+    def test_replacing_annotations_during_initialization_or_training_prevents_save(self):
+        for stage in ("PoseData", "_epoch"):
+            with self.subTest(stage=stage):
+                replacement = self.root / "replacement.h5"
+                replacement.write_bytes(self.labels.read_bytes())
+                with h5py.File(replacement, "r+") as data:
+                    data["images"][0] = 0
+
+                original = getattr(training, stage)
+
+                def replace_after_read(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    if replacement.exists():
+                        replacement.replace(self.labels)
+                    return result
+
+                output = self.root / "rejected.pt"
+                with patch.object(training, stage, side_effect=replace_after_read):
+                    with self.assertRaisesRegex(ValueError, "Annotations changed"):
+                        train(self.source, self.recipe, output)
+                self.assertFalse(output.exists())
+
+    def test_failed_step_closes_the_suspended_hdf5_reader(self):
+        failed = []
+
+        def interrupt(pose, batches, *args):
+            next(batches)
+            failed.append(batches)
+            raise RuntimeError("interrupted")
+
+        with patch.object(training, "_epoch", side_effect=interrupt):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                train(self.source, self.recipe, self.root / "failed.pt")
+        self.assertIsNone(failed[0].gi_frame)
 
     def test_resume_rejects_relabeling_at_same_path(self):
         first = self.root / "first.pt"
