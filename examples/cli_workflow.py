@@ -1,7 +1,7 @@
 """Run the CLI reference examples with a small generated video and annotations."""
 
 import argparse
-from contextlib import nullcontext
+from contextlib import chdir, nullcontext
 import json
 import os
 from pathlib import Path
@@ -104,13 +104,45 @@ def _check_files(directory):
             raise RuntimeError(f"The examples did not write {name}")
 
 
+def _check_execution(argv, expected_device):
+    """Observe the example's training gradients or decoded keypoints before host transfer."""
+    import keras
+    import torch
+
+    from deepposekit.cli import main
+
+    devices = set()
+
+    def observe(model, inputs, output):
+        if not isinstance(model, keras.Model) or not torch.is_tensor(output):
+            return
+        if output.is_meta:
+            return
+        if argv[0] == "train" and output.requires_grad:
+            output.register_hook(lambda grad: devices.add(str(grad.device)))
+        elif argv[0] == "predict" and output.ndim == 3:
+            devices.add(str(output.device))
+
+    with torch.nn.modules.module.register_module_forward_hook(observe):
+        if main(argv):
+            raise RuntimeError(f"Example failed: {shlex.join(argv)}")
+    if devices != {expected_device}:
+        raise RuntimeError(f"Expected {argv[0]} on {expected_device}, observed {devices}")
+    print(f"Verified {argv[0]} on {expected_device}", flush=True)
+
+
 def _run(directory, require_gpu):
     _prepare(directory)
     env = os.environ.copy()
     env.setdefault("MPLBACKEND", "Agg")
     env.setdefault("OMP_NUM_THREADS", "1")
+    gpu = None
     for _, argv in EXAMPLES:
         print(shlex.join(["deepposekit", *argv]), flush=True)
+        if require_gpu and argv[0] in {"train", "predict"}:
+            with chdir(directory):
+                _check_execution(argv, gpu)
+            continue
         result = subprocess.run(
             [sys.executable, "-m", "deepposekit", *argv],
             cwd=directory,
@@ -125,8 +157,13 @@ def _run(directory, require_gpu):
         if argv == ("doctor",):
             report = json.loads(result.stdout)
             print("PyTorch devices:", ", ".join(report["devices"]), flush=True)
-            if require_gpu and not report["gpu_available"]:
-                raise RuntimeError("PyTorch did not report a GPU. Check deepposekit doctor.")
+            if require_gpu:
+                gpu = report["keras_device"]
+                if not gpu or gpu.split(":")[0] not in {"cuda", "mps"}:
+                    raise RuntimeError(
+                        f"Expected Keras on a PyTorch GPU, got {gpu}. "
+                        "Check deepposekit doctor and KERAS_TORCH_DEVICE."
+                    )
         elif argv[:2] == ("imgaug", "toml"):
             names = [
                 item["name"]
@@ -146,7 +183,7 @@ def main():
     parser.add_argument(
         "--require-gpu",
         action="store_true",
-        help="Require PyTorch to report a visible GPU before running the examples.",
+        help="Verify training gradients and prediction outputs on the selected GPU.",
     )
     parser.add_argument(
         "--output-dir",

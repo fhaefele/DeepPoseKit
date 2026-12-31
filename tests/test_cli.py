@@ -73,6 +73,7 @@ class TerminalTests(unittest.TestCase):
         self.assertIsNone(find_spec("tensorflow"))
         env = os.environ.copy()
         env.pop("KERAS_BACKEND", None)
+        env["KERAS_TORCH_DEVICE"] = "cpu"
         result = subprocess.run(
             [sys.executable, "-m", "deepposekit", "doctor"],
             env=env,
@@ -82,8 +83,25 @@ class TerminalTests(unittest.TestCase):
         )
         report = json.loads(result.stdout)
         self.assertEqual(report["keras_backend"], "torch")
+        self.assertEqual(report["keras_device"], "cpu")
         self.assertTrue(report["pytorch"])
         self.assertIn("CPU", report["devices"])
+
+    def test_workflow_observes_training_and_prediction_devices(self):
+        import keras
+        from examples.cli_workflow import EXAMPLES, _check_execution, _prepare
+
+        with TemporaryDirectory() as work, chdir(work), redirect_stdout(StringIO()):
+            _prepare(Path(work))
+            device = str(keras.ops.zeros(()).device)
+            for _, argv in EXAMPLES:
+                if argv[0] in {"train", "predict"}:
+                    _check_execution(argv, device)
+            with (
+                patch("deepposekit.cli.main", return_value=0),
+                self.assertRaisesRegex(RuntimeError, "Expected train"),
+            ):
+                _check_execution(("train", "training.toml"), device)
 
     def test_grouped_help_wraps_and_respects_color(self):
         class Terminal(StringIO):

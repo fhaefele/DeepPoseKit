@@ -601,6 +601,9 @@ def doctor(args):
     devices = ["CPU", *cuda_devices]
     if mps_available:
         devices.append("MPS")
+    backend = keras.config.backend()
+    # KERAS_TORCH_DEVICE can select CPU even when CUDA is visible.
+    keras_device = str(keras.ops.zeros(()).device) if backend == "torch" else None
     print(
         json.dumps(
             {
@@ -610,7 +613,8 @@ def doctor(args):
                 "python": sys.version.split()[0],
                 "pytorch": torch.__version__,
                 "keras": keras.__version__,
-                "keras_backend": keras.config.backend(),
+                "keras_backend": backend,
+                "keras_device": keras_device,
                 "cuda_wheels_installed": torch.version.cuda is not None,
                 "cuda_runtime": torch.version.cuda,
                 "gpu_available": torch.cuda.is_available() or mps_available,
