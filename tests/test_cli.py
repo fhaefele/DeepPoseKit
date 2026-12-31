@@ -490,17 +490,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(report["per_keypoint_mean_px"]), 2)
 
     def test_compiled_prediction_reuses_one_graph_and_keeps_short_batch(self):
-        import torch
+        import torch._inductor
 
-        # Exercise export and full graph capture without compiling native
-        # kernels on every CI worker.
-        compile_graph = torch.compile
+        # A plain FX interpreter would accept in-place operations that fail
+        # during Inductor's graph validation. Exercise the real compiler.
         output = self.path / "compiled.npy"
         with patch(
-            "torch.compile",
-            side_effect=lambda graph, **kwargs: compile_graph(
-                graph, backend="eager", **kwargs
-            ),
+            "torch._inductor.compile", wraps=torch._inductor.compile,
         ) as compile_model:
             status, _, errors = invoke(
                 "predict", self.checkpoint, self.video, output,
