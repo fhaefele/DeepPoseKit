@@ -1,6 +1,7 @@
 """DeepPoseKit command line and shell completion."""
 
 import argparse
+from decimal import Decimal, InvalidOperation
 from functools import partial
 from math import isfinite
 from pathlib import Path
@@ -38,6 +39,17 @@ def _index(value):
     number = int(value)
     if number < 0:
         raise argparse.ArgumentTypeError("expected a nonnegative integer")
+    return number
+
+
+def _finite_real(value):
+    try:
+        # Keep the original precision for cutoffs applied to integer arrays.
+        number = Decimal(value)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError("expected a finite number") from None
+    if not number.is_finite() or not isfinite(number):
+        raise argparse.ArgumentTypeError("expected a finite number")
     return number
 
 
@@ -370,10 +382,25 @@ def make_parser(
     review_options(trace, "png")
     selector = trace.add_mutually_exclusive_group()
     selector.add_argument(
-        "--keypoint", default="0", help="Keypoint index or name from a skeleton."
+        "--keypoint",
+        action="append",
+        help="Keypoint index or skeleton name. Repeat to plot more. Defaults to index 0.",
     )
     selector.add_argument(
-        "--keypoint-name", help="Select a skeleton name, including numeric names."
+        "--keypoints",
+        action="append",
+        metavar="LIST",
+        help="Comma-separated zero-based indices or inclusive ranges, e.g. 0-3,5.",
+    )
+    selector.add_argument(
+        "--keypoint-name",
+        action="append",
+        help="Skeleton name, including numeric names. Repeat to plot more.",
+    )
+    trace.add_argument(
+        "--confidence-threshold",
+        type=_finite_real,
+        help="Shade frames at or above this confidence and filter the X–Y trajectory.",
     )
     outliers = review.add_parser(
         "outliers", help="Rank frames by confidence drops and coordinate jumps."
