@@ -1,6 +1,5 @@
 from contextlib import ExitStack, chdir, redirect_stderr, redirect_stdout
 from importlib.machinery import ModuleSpec
-from importlib.util import find_spec
 from io import StringIO
 import json
 import os
@@ -70,12 +69,15 @@ class TerminalTests(unittest.TestCase):
         setup.assert_not_called()
 
     def test_default_doctor_runs_without_tensorflow(self):
-        self.assertIsNone(find_spec("tensorflow"))
         env = os.environ.copy()
         env.pop("KERAS_BACKEND", None)
         env["KERAS_TORCH_DEVICE"] = "cpu"
         result = subprocess.run(
-            [sys.executable, "-m", "deepposekit", "doctor"],
+            [
+                sys.executable, "-c",
+                "import sys; sys.modules['tensorflow'] = None; "
+                "from deepposekit.cli import main; sys.exit(main(['doctor']))",
+            ],
             env=env,
             check=True,
             text=True,
@@ -86,6 +88,20 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual(report["keras_device"], "cpu")
         self.assertTrue(report["pytorch"])
         self.assertIn("CPU", report["devices"])
+
+    def test_doctor_skips_cards_invisible_to_cuda_runtime(self):
+        with (
+            patch("torch.cuda.is_available", return_value=False),
+            patch("torch.cuda.device_count", return_value=1),
+            patch("torch.cuda.get_device_name", side_effect=RuntimeError) as name,
+            patch("torch.backends.mps.is_available", return_value=False),
+        ):
+            status, out, err = invoke("doctor")
+        self.assertEqual(status, 0, err)
+        name.assert_not_called()
+        report = json.loads(out)
+        self.assertFalse(report["gpu_available"])
+        self.assertEqual(report["devices"], ["CPU"])
 
     def test_workflow_observes_training_and_prediction_devices(self):
         import keras

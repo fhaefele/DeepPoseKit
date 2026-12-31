@@ -606,11 +606,14 @@ def doctor(args):
 
     from deepposekit import __version__
 
-    cuda_devices = [
-        torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())
-    ]
+    # NVML may enumerate cards that the CUDA runtime cannot initialize.
+    cuda_available = torch.cuda.is_available()
     mps_available = torch.backends.mps.is_available()
-    devices = ["CPU", *cuda_devices]
+    devices = ["CPU"]
+    if cuda_available:
+        devices.extend(
+            torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())
+        )
     if mps_available:
         devices.append("MPS")
     backend = keras.config.backend()
@@ -629,7 +632,7 @@ def doctor(args):
                 "keras_device": keras_device,
                 "cuda_wheels_installed": torch.version.cuda is not None,
                 "cuda_runtime": torch.version.cuda,
-                "gpu_available": torch.cuda.is_available() or mps_available,
+                "gpu_available": cuda_available or mps_available,
                 "devices": devices,
             },
             indent=2,
