@@ -10,6 +10,8 @@ import warnings
 
 import torch
 
+from deepposekit._runtime import torch_runtime
+
 from .checkpoint import NativePose
 from .data import PoseData
 
@@ -132,7 +134,7 @@ def train(checkpoint, recipe, output, *, device="cpu", resume=False):
     run = {
         "training.toml": raw, "settings": settings, "source_sha256": pose.source_sha256,
         "resume": resume, "initial_step": step, "history": [],
-        "torch": str(torch.__version__), "device": str(pose.device),
+        "runtime": torch_runtime(pose.device),
     }
     for _ in range(options.epochs):
         # Keras retains the ordered iterator across partial epochs and ends
