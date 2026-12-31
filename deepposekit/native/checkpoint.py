@@ -69,12 +69,15 @@ class NativePose:
             pose.network.load_state_dict(state["weights"], strict=True)
             pose.source_files = state["source_files"]
             pose.runs = state["runs"]
+            pose.original_sha256 = state.get("original_sha256")
             pose.optimizer_state = state["optimizer"]
         else:
             raise ValueError("Expected a .keras or native .pt checkpoint")
         with path.open("rb") as stream:
             pose.source_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         pose.network.to(device)
+        if path.suffix == ".keras":
+            pose.original_sha256 = pose.source_sha256
         return pose
 
     @property
@@ -101,6 +104,7 @@ class NativePose:
             raise ValueError("Native checkpoints must end in .pt")
         state = {
             "format": _FORMAT,
+            "original_sha256": self.original_sha256,
             "graph": self.graph,
             "metadata": self.metadata,
             "weights": self.network.state_dict(),

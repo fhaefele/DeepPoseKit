@@ -123,7 +123,9 @@ def train(checkpoint, recipe, output, *, device="cpu", resume=False):
         if not pose.runs or pose.optimizer_state is None:
             raise ValueError("Resume requires a previously trained native checkpoint")
         previous = pose.runs[-1]
-        if previous["settings"] | {"epochs": options.epochs} != settings:
+        # A relocated, byte-identical HDF5 is the same training input.
+        relocated = {"epochs": options.epochs, "annotations": str(path)}
+        if previous["settings"] | relocated != settings:
             raise ValueError("Resume requires the same data and training settings")
         optimizer.load_state_dict(pose.optimizer_state)
         step = previous["steps"]
@@ -144,6 +146,13 @@ def train(checkpoint, recipe, output, *, device="cpu", resume=False):
             batches = data.batches(options.validation_batch_size, validation=True)
             metrics["val_loss"] = _epoch(pose, batches, validation)
         run["history"].append(metrics)
+    # A finite last loss does not guarantee a finite final update, particularly
+    # without validation. Check the model and all Adam slots before publishing.
+    tensors = list(pose.network.state_dict().values())
+    for slots in optimizer.state.values():
+        tensors.extend((slots["exp_avg"], slots["exp_avg_sq"]))
+    if not torch.stack([torch.isfinite(t).all() for t in tensors]).all():
+        raise ValueError("Nonfinite native model or optimizer state")
     run["steps"] = step
     pose.runs.append(run)
     pose.optimizer_state = optimizer.state_dict()
