@@ -3,12 +3,14 @@
 from contextlib import ExitStack, redirect_stdout
 from dataclasses import dataclass
 from hashlib import sha256
+from importlib.metadata import distributions
 from importlib.util import find_spec
 from inspect import Parameter, signature
 from math import isfinite
 import json
 import os
 from pathlib import Path
+import re
 from stat import S_ISDIR
 import sys
 import tomllib
@@ -603,9 +605,49 @@ def _learning_rate(network):
     return float(keras.ops.convert_to_numpy(network.optimizer.learning_rate))
 
 
+def _imgaug_runtime():
+    """Both imgaug and imaug install the same import package."""
+    runtime = {"distribution": None, "version": getattr(imgaug, "__version__", None)}
+    if not getattr(imgaug, "__file__", None):
+        return runtime
+    try:
+        module = Path(imgaug.__file__).resolve()
+        owners = [
+            (name, dist)
+            for name in ("imgaug", "imaug")
+            for dist in distributions(name=name)
+            if any(
+                str(file) == "imgaug/__init__.py"
+                and Path(dist.locate_file(file)).resolve() == module
+                for file in dist.files or ()
+            )
+        ]
+        if len(owners) != 1:
+            return runtime
+        name, dist = owners[0]
+        runtime.update(distribution=name, version=dist.version or runtime["version"])
+        # PEP 610 URLs and requested revisions can contain credentials or paths.
+        source = json.loads(dist.read_text("direct_url.json") or "{}")
+        vcs = source.get("vcs_info") if isinstance(source, dict) else None
+        if isinstance(vcs, dict):
+            commit = vcs.get("commit_id")
+            if isinstance(commit, str) and re.fullmatch(
+                r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", commit
+            ):
+                runtime["commit_id"] = commit
+    except (OSError, ValueError, TypeError):
+        # Missing or malformed optional installation records must not stop training.
+        pass
+    return runtime
+
+
 def _training_runtime(network):
     backend = keras.config.backend()
-    runtime = {"keras": keras.__version__, "keras_backend": backend}
+    runtime = {
+        "keras": keras.__version__,
+        "keras_backend": backend,
+        "imgaug": _imgaug_runtime(),
+    }
     if backend == "torch":
         runtime.update(torch_runtime(next(network.parameters()).device))
     else:
@@ -664,7 +706,12 @@ class _TrainingRecord(keras.callbacks.Callback):
 
     def attach(self, model, *, epoch=None, batch=None):
         rate = _learning_rate(model.train_model)
-        checkpoint = {"learning_rate": rate}
+        checkpoint = {
+            "learning_rate": rate,
+            "optimizer_iterations": int(
+                keras.ops.convert_to_numpy(model.train_model.optimizer.iterations)
+            ),
+        }
         snapshot = self.settings | {"checkpoint": checkpoint}
         if epoch is not None:
             checkpoint["epoch"] = epoch + 1

@@ -16,7 +16,7 @@
 import warnings
 
 import numpy as np
-from keras import Model
+from keras import Model, config
 from keras.callbacks import Callback
 from keras.layers import Input
 
@@ -182,6 +182,16 @@ class BaseModel:
                 dataset.workers = n_workers
                 dataset.use_multiprocessing = use_multiprocessing
                 dataset.max_queue_size = max_queue_size
+
+        if config.backend() == "torch" and (
+            n_workers > 1 or (n_workers > 0 and use_multiprocessing)
+        ):
+            # Keras 3.15 previews a batch to build losses and metrics, then
+            # resets the iterator with prefetched batches still in the queue.
+            # Build from the functional graph before starting the enqueuer.
+            self.train_model._symbolic_build(
+                data_batch=(self.train_model.input, self.train_model.output)
+            )
 
         callbacks = self.activate_callbacks(callbacks)
         if getattr(self, "_training_files", None):

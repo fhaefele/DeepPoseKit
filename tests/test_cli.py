@@ -1,5 +1,6 @@
 from contextlib import ExitStack, chdir, redirect_stderr, redirect_stdout
 from importlib.machinery import ModuleSpec
+from importlib.metadata import distributions
 from io import StringIO
 import json
 import os
@@ -24,6 +25,64 @@ def invoke(*args):
     with redirect_stdout(out), redirect_stderr(err):
         status = main([str(value) for value in args])
     return status, out.getvalue(), err.getvalue()
+
+
+class AugmentationRuntimeTests(unittest.TestCase):
+    def test_only_the_distribution_owning_the_import_supplies_provenance(self):
+        from deepposekit.cli import training
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = root / "imgaug/__init__.py"
+            module.parent.mkdir()
+            module.touch()
+            paths = [str(root), str(root / "shadowed")]
+            for name, folder in (("imgaug", root / "shadowed"), ("imaug", root)):
+                info = folder / f"{name}-1.0.dist-info"
+                info.mkdir(parents=True)
+                (info / "METADATA").write_text(f"Name: {name}\nVersion: 1.0\n")
+                (info / "RECORD").write_text("imgaug/__init__.py,,\n")
+
+            direct = root / "imaug-1.0.dist-info/direct_url.json"
+            commit = "ab" * 20
+            direct.write_text(
+                json.dumps(
+                    {
+                        "url": "https://private@example.org/repo",
+                        "vcs_info": {
+                            "vcs": "git",
+                            "requested_revision": "main",
+                            "commit_id": commit,
+                        },
+                    }
+                )
+            )
+            with (
+                patch.object(training.imgaug, "__file__", str(module)),
+                patch.object(training.imgaug, "__version__", "0.4.0", create=True),
+                patch.object(
+                    training,
+                    "distributions",
+                    new=lambda name: distributions(name=name, path=paths),
+                ),
+            ):
+                expected = {"distribution": "imaug", "version": "1.0"}
+                self.assertEqual(
+                    training._imgaug_runtime(), expected | {"commit_id": commit}
+                )
+                direct.write_text('{"vcs_info":{"commit_id":"private/path"}}')
+                self.assertEqual(training._imgaug_runtime(), expected)
+                direct.write_text("invalid JSON")
+                self.assertEqual(training._imgaug_runtime(), expected)
+                unknown = {"distribution": None, "version": "0.4.0"}
+                paths.remove(str(root))
+                self.assertEqual(training._imgaug_runtime(), unknown)
+                paths.clear()
+                self.assertEqual(training._imgaug_runtime(), unknown)
+                shadow = root / "shadowed/imgaug-1.0.dist-info"
+                shadow.rename(root / shadow.name)
+                paths.append(str(root))
+                self.assertEqual(training._imgaug_runtime(), unknown)
 
 
 class TerminalTests(unittest.TestCase):
@@ -371,6 +430,8 @@ class WorkflowTests(unittest.TestCase):
         runtime = settings["runtime"]
         self.assertEqual(runtime["keras"], keras.__version__)
         self.assertEqual(runtime["keras_backend"], keras.config.backend())
+        self.assertIn(runtime["imgaug"]["distribution"], ("imgaug", "imaug", None))
+        self.assertEqual(settings["checkpoint"]["optimizer_iterations"], 2)
         if keras.config.backend() == "torch":
             device = next(self.model.train_model.parameters()).device
             self.assertEqual(runtime["device"], str(device))
@@ -412,6 +473,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(status, 0, errors)
         best_settings = json.loads(best_output)
         self.assertEqual(best_settings["checkpoint"]["epoch"], 1)
+        self.assertEqual(best_settings["checkpoint"]["optimizer_iterations"], 1)
         self.assertEqual(
             best_settings["observed_epoch_end_learning_rates"], observed[:1]
         )
@@ -423,6 +485,7 @@ class WorkflowTests(unittest.TestCase):
         batch_settings = json.loads(batch_output)
         self.assertEqual(batch_settings["checkpoint"]["epoch"], 1)
         self.assertEqual(batch_settings["checkpoint"]["batch"], 1)
+        self.assertEqual(batch_settings["checkpoint"]["optimizer_iterations"], 1)
         self.assertEqual(batch_settings["observed_epoch_end_learning_rates"], [])
 
         copied = self.path / "recipe-copy.keras"
