@@ -15,17 +15,30 @@
 
 from keras.config import floatx
 from keras.utils import PyDataset
+import imgaug as ia
 import imgaug.augmenters as iaa
 
 import numpy as np
 import copy
 
-from deepposekit.utils.keypoints import draw_confidence_maps
+from deepposekit.utils.keypoints import (
+    MISSING_KEYPOINT,
+    draw_confidence_maps,
+    normalize_missing_keypoints,
+    numpy_to_imgaug,
+)
 from deepposekit.io.BaseGenerator import BaseGenerator
 
 import warnings
 
 __all__ = ["TrainingGenerator"]
+
+
+class _MissingKeypoint(ia.Keypoint):
+    """Keep missingness through imgaug coordinate changes and FlipAxis swaps."""
+
+    def deepcopy(self, x=None, y=None):
+        return type(self)(self.x if x is None else x, self.y if y is None else y)
 
 
 class TrainingGenerator(PyDataset):
@@ -278,8 +291,22 @@ class TrainingGenerator(PyDataset):
         for idx in range(images.shape[0]):
             images_idx = images[idx, None]
             keypoints_idx = keypoints[idx, None]
-            augmented_idx = self.augmenter(images=images_idx, keypoints=keypoints_idx)
-            images_aug_idx, keypoints_aug_idx = augmented_idx
+            track_missing = self.confidence and np.any(keypoints_idx == MISSING_KEYPOINT)
+            if track_missing:
+                annotated = numpy_to_imgaug(images[idx], keypoints[idx])
+                for i in np.flatnonzero(keypoints[idx, :, 0] == MISSING_KEYPOINT):
+                    annotated.keypoints[i] = _MissingKeypoint(*keypoints[idx, i])
+                keypoints_idx = [annotated]
+            images_aug_idx, keypoints_aug_idx = self.augmenter(
+                images=images_idx, keypoints=keypoints_idx
+            )
+            if track_missing:
+                augmented = keypoints_aug_idx[0]
+                coords = augmented.to_xy_array().astype(keypoints.dtype, copy=False)
+                for i, point in enumerate(augmented.keypoints):
+                    if isinstance(point, _MissingKeypoint):
+                        coords[i] = MISSING_KEYPOINT
+                keypoints_aug_idx = coords[None]
             images_aug.append(images_aug_idx)
             keypoints_aug.append(keypoints_aug_idx)
 
@@ -290,6 +317,8 @@ class TrainingGenerator(PyDataset):
     def generate_batch(self, indexes):
         """Generates data containing batch_size samples"""
         X, y = self.load_batch(indexes)
+        if self.confidence:
+            y = normalize_missing_keypoints(y)
         if self.augmenter is not None and not self.validation:
             X, y = self.augment(X, y)
         if self.confidence:
