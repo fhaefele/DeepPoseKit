@@ -316,6 +316,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(int(trained.train_model.optimizer.iterations), 1)
 
     def test_training_recipe_extracts_exact_toml_and_resolved_settings(self):
+        import keras
+
         config = self.path / "recipe.toml"
         source = (
             self.config.read_text()
@@ -366,6 +368,12 @@ class WorkflowTests(unittest.TestCase):
             parse_constant=lambda value: self.fail(f"Invalid JSON number: {value}"),
         )
         self.assertEqual(settings["working_directory"], str(Path.cwd()))
+        runtime = settings["runtime"]
+        self.assertEqual(runtime["keras"], keras.__version__)
+        self.assertEqual(runtime["keras_backend"], keras.config.backend())
+        if keras.config.backend() == "torch":
+            device = next(self.model.train_model.parameters()).device
+            self.assertEqual(runtime["device"], str(device))
         self.assertEqual(settings["data"]["path"], str(self.annotations))
         self.assertEqual(settings["data"]["dataset"], "images")
         self.assertEqual(settings["data"]["preprocessing"], "camera LUT + CLAHE")
