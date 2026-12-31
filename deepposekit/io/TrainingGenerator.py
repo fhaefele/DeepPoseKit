@@ -291,21 +291,31 @@ class TrainingGenerator(PyDataset):
         for idx in range(images.shape[0]):
             images_idx = images[idx, None]
             keypoints_idx = keypoints[idx, None]
-            track_missing = self.confidence and np.any(keypoints_idx == MISSING_KEYPOINT)
-            if track_missing:
+            missing = np.flatnonzero(keypoints[idx, :, 0] == MISSING_KEYPOINT)
+            if self.confidence and missing.size:
                 annotated = numpy_to_imgaug(images[idx], keypoints[idx])
-                for i in np.flatnonzero(keypoints[idx, :, 0] == MISSING_KEYPOINT):
+                for i in missing:
                     annotated.keypoints[i] = _MissingKeypoint(*keypoints[idx, i])
                 keypoints_idx = [annotated]
             images_aug_idx, keypoints_aug_idx = self.augmenter(
                 images=images_idx, keypoints=keypoints_idx
             )
-            if track_missing:
+            if self.confidence and missing.size:
                 augmented = keypoints_aug_idx[0]
+                marked = [
+                    i
+                    for i, point in enumerate(augmented.keypoints)
+                    if isinstance(point, _MissingKeypoint)
+                ]
+                if (
+                    len(marked) != missing.size
+                    or len(augmented.keypoints) != keypoints.shape[1]
+                ):
+                    raise ValueError(
+                        "Augmentation must preserve keypoint count and missing keypoint markers."
+                    )
                 coords = augmented.to_xy_array().astype(keypoints.dtype, copy=False)
-                for i, point in enumerate(augmented.keypoints):
-                    if isinstance(point, _MissingKeypoint):
-                        coords[i] = MISSING_KEYPOINT
+                coords[marked] = MISSING_KEYPOINT
                 keypoints_aug_idx = coords[None]
             images_aug.append(images_aug_idx)
             keypoints_aug.append(keypoints_aug_idx)
