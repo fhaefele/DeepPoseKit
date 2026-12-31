@@ -176,6 +176,17 @@ def draw_confidence_maps(
     return confidence_maps
 
 
+def training_confidence_maps(
+    images, keypoints, graph, output_shape, use_graph, sigma, graph_scale, *, dtype
+):
+    """Draw and scale training targets before casting once for device transfer."""
+    maps = draw_confidence_maps(images, keypoints, graph, output_shape, use_graph, sigma)
+    maps *= 255
+    if use_graph:
+        maps[..., keypoints.shape[1]:] *= graph_scale
+    return maps.astype(dtype, copy=False)
+
+
 def numpy_to_imgaug(image, keypoints):
     """Returns imgaug keypoints"""
     keypoints_list = []

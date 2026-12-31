@@ -20,7 +20,8 @@ import imgaug.augmenters as iaa
 import numpy as np
 import copy
 
-from deepposekit.utils.keypoints import draw_confidence_maps
+from deepposekit.utils.io import epoch_order, split_indices
+from deepposekit.utils.keypoints import training_confidence_maps
 from deepposekit.io.BaseGenerator import BaseGenerator
 
 import warnings
@@ -177,11 +178,9 @@ class TrainingGenerator(PyDataset):
                 "`n_validation` is 0. Increase `validation_split` to use a validation set."
             )
 
-        val_index = np.random.choice(self.index, self.n_validation, replace=False)
-        self.val_index = self.index[val_index]
-        # indices for training set in  sample_index
-        train_index = np.invert(np.isin(self.index, self.val_index))
-        self.train_index = self.index[train_index]
+        self.train_index, self.val_index = split_indices(
+            self.index, self.n_validation, np.random
+        )
         self.n_train = len(self.train_index)
         self.n_keypoints = self.generator.keypoints_shape[0]
 
@@ -259,11 +258,9 @@ class TrainingGenerator(PyDataset):
 
     def on_epoch_end(self):
         """Updates indexes after each epoch"""
-        self.train_range = np.arange(self.n_train)
-        self.val_range = np.arange(self.n_validation)
-        if self.shuffle:
-            np.random.shuffle(self.train_range)
-            np.random.shuffle(self.val_range)
+        self.train_range, self.val_range = epoch_order(
+            self.n_train, self.n_validation, self.shuffle, np.random
+        )
 
     def load_batch(self, indexes):
         if self.validation:
@@ -293,20 +290,10 @@ class TrainingGenerator(PyDataset):
         if self.augmenter is not None and not self.validation:
             X, y = self.augment(X, y)
         if self.confidence:
-            y = draw_confidence_maps(
-                images=X,
-                keypoints=y,
-                graph=self.graph,
-                output_shape=self.output_shape,
-                use_graph=self.use_graph,
-                sigma=self.output_sigma,
+            y = training_confidence_maps(
+                X, y, self.graph, self.output_shape, self.use_graph,
+                self.output_sigma, self.graph_scale, dtype=floatx(),
             )
-            y *= 255
-            if self.use_graph:
-                y[..., self.n_keypoints :] *= self.graph_scale
-            # Keep the drawing and scaling precision, then cast once before
-            # Keras transfers a target for each output to the training device.
-            y = y.astype(floatx(), copy=False)
         if self.n_outputs > 1:
             y = (y,) * self.n_outputs
 

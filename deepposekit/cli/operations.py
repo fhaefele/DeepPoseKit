@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from shutil import copyfileobj
 import sys
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryFile
 from unicodedata import normalize
 from uuid import uuid4
 
@@ -22,6 +22,7 @@ from deepposekit.models._checkpoint import (
     TRAINING_SETTINGS_ENTRY,
 )
 from deepposekit.models.loading import read_checkpoint_metadata, read_training_file
+from deepposekit.utils.io import atomic_output
 from deepposekit.utils.keypoints import graph_to_edges, keypoint_errors
 
 
@@ -61,18 +62,6 @@ def output_file(path, suffix, overwrite, *inputs):
     if not path.parent.is_dir():
         raise ValueError(f"Output needs an existing parent directory: {path}")
     return path
-
-
-@contextmanager
-def atomic_output(path, overwrite):
-    """Publish a complete artifact on the same filesystem."""
-    with TemporaryDirectory(dir=path.parent, prefix=".deepposekit-") as directory:
-        temporary = Path(directory) / path.name
-        yield temporary
-        if overwrite:
-            os.replace(temporary, path)
-        else:
-            os.link(temporary, path)
 
 
 def annotation_arrays(file, dataset, *, allow_empty=False):
