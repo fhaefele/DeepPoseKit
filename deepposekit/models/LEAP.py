@@ -13,13 +13,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from keras import Model, activations
+from keras import Model, activations, ops
+from keras.config import backend
 from keras.layers import BatchNormalization, Conv2D, Conv2DTranspose
+from keras.saving import register_keras_serializable
 
 from deepposekit.models.engine import BaseModel
 from deepposekit.models.layers.convolutional import UpSampling2D
 from deepposekit.models.layers.leap import ConvBlock2D, ConvPool2D
 from deepposekit.models.layers.util import ImageNormalization
+
+
+@register_keras_serializable(package="deepposekit")
+class BicubicUpSampling2D(UpSampling2D):
+    """Keep the TensorFlow Keys cubic kernel and its edge normalization."""
+
+    def call(self, inputs):
+        # Torch uses Keys for antialiased bicubic resize. Upsampling keeps
+        # the filter width unchanged and samples at half-pixel centers.
+        shape = ops.shape(inputs)
+        spatial = shape[2:] if self.data_format == "channels_first" else shape[1:3]
+        return ops.image.resize(
+            inputs,
+            tuple(dim * factor for dim, factor in zip(spatial, self.size)),
+            interpolation="bicubic",
+            antialias=True,
+            data_format=self.data_format,
+        )
 
 
 class LEAP(BaseModel):
@@ -151,7 +171,12 @@ class LEAP(BaseModel):
         )(x2)
 
         if self.upsampling:
-            x4 = UpSampling2D(interpolation=self.interpolation)(x3)
+            upsample = (
+                BicubicUpSampling2D
+                if backend() == "torch" and self.interpolation.lower() == "bicubic"
+                else UpSampling2D
+            )
+            x4 = upsample(interpolation=self.interpolation)(x3)
         else:
             x4 = Conv2DTranspose(
                 self.filters * 2,
@@ -176,7 +201,7 @@ class LEAP(BaseModel):
         )(x4)
 
         if self.upsampling:
-            x_out = UpSampling2D(interpolation=self.interpolation)(x4)
+            x_out = upsample(interpolation=self.interpolation)(x4)
             x_out = Conv2D(
                 self.train_generator.n_output_channels,
                 kernel_size=3,

@@ -40,6 +40,7 @@ from deepposekit.models.layers.convolutional import (
 )
 from deepposekit.models.layers.deeplabcut import ImageNetPreprocess
 from deepposekit.models.layers.util import ImageNormalization
+from deepposekit.models.LEAP import BicubicUpSampling2D
 
 _MODELS = {"LEAP", "StackedDenseNet", "StackedHourglass", "DeepLabCut"}
 _CUSTOM_LAYERS = {
@@ -178,6 +179,25 @@ def _load_modern(path, custom_objects, compile_model, training_files):
     return model, metadata
 
 
+def _restore_leap_upsampling(model):
+    """Replace stock bicubic layers in TensorFlow-era HDF5 and Keras graphs."""
+    replacements = {
+        layer.name: BicubicUpSampling2D.from_config(layer.get_config())
+        for layer in model.layers
+        if type(layer) is UpSampling2D and layer.interpolation == "bicubic"
+    }
+    if not replacements:
+        return model
+    # Reuse every weighted layer. Keras clones the compile configuration
+    # but initializes a new optimizer, so restore its slots and step count.
+    restored = keras.models.clone_model(
+        model, clone_function=lambda layer: replacements.get(layer.name, layer)
+    )
+    if model.compiled and model.optimizer is not None and model.optimizer.built:
+        restored.optimizer.set_weights(model.optimizer.variables)
+    return restored
+
+
 def _geometry(config):
     try:
         geometry = {
@@ -305,6 +325,12 @@ def load_model(path, generator=None, augmenter=None, custom_objects=None, compil
         train_model, metadata = _load_modern(path, objects, compile, training_files)
     else:
         raise ValueError(f"Unsupported DeepPoseKit checkpoint format at {path}")
+    if (
+        keras.config.backend() == "torch"
+        and metadata["pose_model_config"]["class_name"] == "LEAP"
+    ):
+        with keras.saving.custom_object_scope(objects):
+            train_model = _restore_leap_upsampling(train_model)
     model = _restore_model(train_model, metadata, generator, augmenter)
     model._training_files = training_files
     return model
