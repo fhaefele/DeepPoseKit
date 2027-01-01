@@ -186,6 +186,9 @@ def read_training_config(
         keras.Model.fit, *_KERAS_FIT_CONTEXT
     )
     fit_options = _section(source, "training", fit_keys | {"random_seed"})
+    if "DPK_BENCHMARK_CONFIG_SHA256" in os.environ:
+        # Native training shuffles samples only, never the batches a second time.
+        fit_options.setdefault("shuffle", False)
     random_seed = fit_options.pop("random_seed", None)
     if random_seed is not None:
         _integer(random_seed, 0, "[training].random_seed")
@@ -241,6 +244,9 @@ def _training_generator(config, data, stored=None):
         allowed = _parameters(TrainingGenerator, "generator", "augmenter")
         options.update({key: stored[key] for key in allowed & stored.keys()})
     options.update(config.generator_options)
+    if "DPK_BENCHMARK_CONFIG_SHA256" in os.environ and options.get("random_seed") is None:
+        # Match the native adapter when neither recipe nor initial weights set a split seed.
+        options["random_seed"] = config.random_seed if config.random_seed is not None else 1
     if "augmenter" in options:
         options["augmenter"] = build_augmenters(data, options["augmenter"]) or None
     if "downsample_factor" in options:

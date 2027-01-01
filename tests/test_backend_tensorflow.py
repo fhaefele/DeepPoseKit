@@ -43,7 +43,8 @@ class TensorFlowBackendTest(unittest.TestCase):
                 '[model]\nname = "StackedDenseNet"\ngrowth_rate = 8\nn_transitions = 3\n'
                 "[compile]\njit_compile = false\n"
                 "[training]\nbatch_size = 2\nepochs = 1\nsteps_per_epoch = 1\n"
-                "shuffle = false\nrandom_seed = 23\nverbose = 0\n"
+                "random_seed = 23\nverbose = 0\n"
+                "[augmentation]\nrotations = [90]\nflip_probability = 0.5\n"
             )
             output = root / "results"
             report = json.loads(self.cli(
@@ -60,6 +61,14 @@ class TensorFlowBackendTest(unittest.TestCase):
                     self.assertTrue(Path(run["train"]["output"]).is_file())
                     self.assertIn("cpu", run["runtime"]["device"].lower())
                     self.assertEqual(run["runtime"]["precision"], "fp32")
+                    settings = json.loads(self.cli(
+                        "inspect", run["train"]["output"], "--training-settings"
+                    ))
+                    if run["backend"] == "torch":
+                        self.assertEqual(settings["settings"]["random_seed"], 23)
+                    else:
+                        self.assertEqual(settings["random_seeds"]["generator"], 23)
+                        self.assertFalse(settings["training"]["shuffle"])
                     metrics = run["evaluate"]["metrics"]
                     self.assertEqual(metrics["frames"], len(frames))
                     self.assertTrue(np.isfinite(metrics["per_keypoint_mean_px"]).all())

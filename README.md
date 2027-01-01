@@ -87,7 +87,9 @@ uv run --locked --no-group cpu --extra gpu deepposekit train training.toml \
 
 For a controlled comparison, share initial weights with `--init-from`, set
 `random_seed` and `shuffle = false` in both `[generator]` and `[training]`,
-and use an independent holdout. The report includes process startup, training
+and use an independent holdout. When omitted, the benchmark disables extra
+batch shuffling and uses the saved split seed, training seed or 1, in that order.
+The report includes process startup, training
 and saving in the training time. Evaluation runs separately. Compare the
 recorded devices and precision modes before interpreting timings. For GPU
 comparisons run `--backends keras-torch torch` and `--backends keras-tensorflow`
@@ -104,7 +106,8 @@ require compatible NVIDIA GPUs.
 
 A shared recipe may use `TerminateOnNaN`, `ReduceLROnPlateau` and
 `EarlyStopping`. Omit callbacks that write files. For shared augmentation
-use the following table in place of `[generator].augmenter`. Keras uses imaug
+set `use_graph = false` in `[generator]` and use the following table in place
+of `[generator].augmenter`. Keras uses imaug
 and native PyTorch uses tensor operations. Both apply horizontal flips, then
 counterclockwise rotation in degrees and uniform scaling. Random draws and
 pixel interpolation can differ. Use `--augmentation-engine none` for an

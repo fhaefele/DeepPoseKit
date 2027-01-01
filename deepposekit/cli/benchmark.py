@@ -9,7 +9,7 @@ from hashlib import sha256
 from time import perf_counter
 
 from deepposekit.cli import _path
-from deepposekit.cli.components import named_list
+from deepposekit.cli.components import config_path, named_list
 from deepposekit.cli.runtime import BACKENDS, DEVICES
 
 
@@ -44,14 +44,27 @@ def configure(parser):
     )
 
 
-def _execute(command, output, log, *, env=None):
+def _identity(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _check_inputs(inputs):
+    for path, original in inputs.items():
+        if _identity(path) != original:
+            raise OSError(f"Benchmark input changed: {path}")
+
+
+def _execute(command, output, log, inputs, *, env=None):
     with log.open("xb") as stream:
         start = perf_counter()
         stage = {"log": str(log), "returncode": None}
         try:
+            _check_inputs(inputs)
             result = subprocess.run(
                 command, check=False, stdout=stream, stderr=subprocess.STDOUT, env=env
             )
+            _check_inputs(inputs)
         except OSError as error:
             stage["error"] = str(error)
             return stage
@@ -135,6 +148,14 @@ def run(args):
     device = args.device or runtime.get("device", "auto")
     if device not in DEVICES:
         raise ValueError(f"[runtime].device must be one of {', '.join(DEVICES)}")
+    precision = runtime.get("precision", "default")
+    # BF16 is a training-only autocast mode. Use FP32 for its holdout.
+    evaluation_precision = "fp32" if precision == "bf16" else precision
+    inputs = {path: _identity(path) for path in (args.init_from, args.validation) if path}
+    annotations = data.get("annotations", settings.get("annotations"))
+    if annotations is not None and not data.get("custom_generator"):
+        path = config_path(annotations, config.parent, "annotations")
+        inputs[path] = _identity(path)
     directory = args.output_dir.absolute()
     directory.mkdir(parents=True, exist_ok=False)
     report = {
@@ -159,7 +180,7 @@ def run(args):
         if args.init_from:
             train.extend(["--init-from", report["init_from"]])
         run["train"] = _execute(
-            train, checkpoint, directory / f"{backend}.train.log", env=train_env
+            train, checkpoint, directory / f"{backend}.train.log", inputs, env=train_env
         )
         if "error" not in run["train"]:
             try:
@@ -177,11 +198,14 @@ def run(args):
                 str(checkpoint),
                 report["validation"],
                 f"--dataset={dataset}",
+                "--precision",
+                evaluation_precision,
                 *options,
                 "--output",
                 str(metrics),
             ]
-            stage = _execute(evaluate, metrics, directory / f"{backend}.evaluate.log")
+            stage = _execute(evaluate, metrics, directory / f"{backend}.evaluate.log", inputs)
+            stage["requested_precision"] = evaluation_precision
             run["evaluate"] = stage
             failed |= "error" in stage
     text = json.dumps(report, indent=2, allow_nan=False)

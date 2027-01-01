@@ -150,6 +150,30 @@ class BenchmarkTests(unittest.TestCase):
         command = self.process.call_args_list[0].args[0]
         self.assertEqual(command[command.index("--device") + 1], "cpu")
 
+    def test_changed_training_input_invalidates_comparison(self):
+        labels = self.config.parent / "labels.h5"
+        labels.write_bytes(b"before")
+        self.config.write_text('[data]\nannotations="labels.h5"')
+
+        def change_labels(command, **kwargs):
+            labels.write_bytes(b"after")
+            return self.execute(command, **kwargs)
+
+        self.process.side_effect = change_labels
+        status, runs = self.invoke("--backends", "torch", "keras-torch")
+        self.assertEqual(status, 1)
+        self.assertEqual(self.process.call_count, 1)
+        for run in runs:
+            self.assertIn("Benchmark input changed", run["train"]["error"])
+
+    def test_validation_uses_requested_precision(self):
+        self.config.write_text('[runtime]\nprecision="fp32"')
+        status, runs = self.invoke("--backends", "torch", "--validation", str(self.config))
+        self.assertEqual(status, 0)
+        command = self.process.call_args_list[-1].args[0]
+        self.assertEqual(command[command.index("--precision") + 1], "fp32")
+        self.assertEqual(runs[0]["evaluate"]["requested_precision"], "fp32")
+
     def test_missing_runtime_fails_before_evaluation(self):
         def execute(command, **kwargs):
             if command[3] == "inspect":
