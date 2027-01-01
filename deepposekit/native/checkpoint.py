@@ -80,6 +80,20 @@ class NativePose:
             pose.original_sha256 = pose.source_sha256
         return pose
 
+    def generator_config(self):
+        """Keep known keypoint order and use the latest native split settings."""
+        config = self.metadata["train_generator_config"]["config"].copy()
+        for run in self.runs:
+            settings = run["settings"]
+            # Older archives can lack names learned on the first native run.
+            for key in ("skeleton", "skeleton_names"):
+                if settings.get(key) is not None:
+                    config.setdefault(key, settings[key])
+            for key in ("validation_split", "shuffle", "random_seed"):
+                if key in settings:
+                    config[key] = settings[key]
+        return config
+
     @property
     def device(self):
         return next(self.network.parameters()).device

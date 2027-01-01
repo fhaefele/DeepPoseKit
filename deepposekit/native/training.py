@@ -1,6 +1,7 @@
-"""Ordered StackedDenseNet training from a shared checkpoint."""
+"""StackedDenseNet training from a shared checkpoint."""
 
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 import hashlib
 from itertools import islice
@@ -20,6 +21,35 @@ from .data import PoseData
 from .model import fast_batch_norm
 
 
+def _schedule_options(name, values):
+    reduce = name == "reduce_lr_on_plateau"
+    defaults = {"monitor": "val_loss", "mode": "auto"}
+    if reduce:
+        defaults.update(factor=0.1, patience=10, min_delta=1e-4, min_lr=0.0)
+    else:
+        defaults.update(patience=0, min_delta=0.0, restore_best_weights=False)
+    if not isinstance(values, dict):
+        raise ValueError(f"{name} must be a TOML table")
+    unknown = values.keys() - defaults.keys()
+    if unknown:
+        raise ValueError(f"Unknown {name} settings: {sorted(unknown)}")
+    options = defaults | values
+    if options["monitor"] not in ("loss", "val_loss") or options["mode"] not in ("min", "auto"):
+        raise ValueError(f"{name} supports loss or val_loss in min or auto mode")
+    if type(options["patience"]) is not int or options["patience"] < 0:
+        raise ValueError(f"{name}.patience must be a nonnegative integer")
+    for key in ("min_delta", "min_lr", "factor"):
+        if key in options:
+            value = options[key]
+            if type(value) not in (int, float) or not isfinite(value) or value < 0:
+                raise ValueError(f"{name}.{key} must be finite and nonnegative")
+    if reduce and not 0 < options["factor"] < 1:
+        raise ValueError(f"{name}.factor must be between 0 and 1 (exclusive)")
+    if not reduce and type(options["restore_best_weights"]) is not bool:
+        raise ValueError(f"{name}.restore_best_weights must be a boolean")
+    return options
+
+
 @dataclass(frozen=True)
 class Recipe:
     """Native TOML recipe. Model and heatmap settings come from the checkpoint."""
@@ -36,9 +66,17 @@ class Recipe:
     augmentation: Augmentation | None = None
     acceleration: str = "none"
 
+    shuffle: bool = False
+    reduce_lr_on_plateau: dict | None = None
+    early_stopping: dict | None = None
+
     @classmethod
     def from_toml(cls, raw):
-        config = tomllib.loads(raw.decode("utf-8"))
+        return cls.from_dict(tomllib.loads(raw.decode("utf-8")))
+
+    @classmethod
+    def from_dict(cls, config):
+        config = config.copy()
         if "augmentation" in config:
             if not isinstance(config["augmentation"], dict):
                 raise ValueError("augmentation must be a TOML table")
@@ -49,6 +87,12 @@ class Recipe:
         return cls(**config)
 
     def __post_init__(self):
+        if type(self.shuffle) is not bool:
+            raise ValueError("shuffle must be a boolean")
+        for name in ("reduce_lr_on_plateau", "early_stopping"):
+            values = getattr(self, name)
+            if values is not None:
+                object.__setattr__(self, name, _schedule_options(name, values))
         if self.acceleration not in ("none", "tf32", "bf16"):
             raise ValueError("acceleration must be 'none', 'tf32' or 'bf16'")
         for name in ("annotations", "dataset"):
@@ -123,8 +167,24 @@ def _epoch(pose, batches, count, optimizer=None, start=0, bf16=False):
     return total / count
 
 
-def train(checkpoint, recipe, output, *, device="cpu", resume=False):
+def _check_output(output, inputs, overwrite):
+    if output.exists() or output.is_symlink():
+        if not overwrite:
+            raise FileExistsError(output)
+        if not output.is_file() or any(output.samefile(path) for path in inputs):
+            raise ValueError(f"Output must be a file distinct from training inputs: {output}")
+
+
+def train(
+    checkpoint, recipe, output, *, device="cpu", resume=False, overwrite=False,
+    pose=None, options=None, provenance=None,
+):
     """Fine-tune a .keras or .pt file. Resume continues Adam at an epoch boundary.
+
+    Each invocation requests additional epochs. With restore_best_weights,
+    the published model and Adam slots come from the best epoch. Resume uses
+    the final epoch instead and cannot continue after early stopping.
+    The CLI can pass a loaded pose and options=(raw_recipe_bytes, Recipe).
 
     The optional TOML field acceleration selects BF16 autocast ("bf16") or
     uses the caller's enabled cuDNN TF32 mode ("tf32") on NVIDIA CUDA.
@@ -134,24 +194,22 @@ def train(checkpoint, recipe, output, *, device="cpu", resume=False):
     output = Path(output)
     if output.suffix != ".pt" or not output.parent.is_dir():
         raise ValueError("Expected a .pt output in an existing directory")
-    if output.exists():
-        raise FileExistsError(output)
-    raw = recipe.read_bytes()
-    options = Recipe.from_toml(raw)
+    if type(overwrite) is not bool:
+        raise ValueError("overwrite must be a boolean")
+    if options is None:
+        raw = recipe.read_bytes()
+        options = Recipe.from_toml(raw)
+    else:
+        raw, options = options
     path = (recipe.parent / options.annotations).resolve()
-    pose = NativePose.load(checkpoint, device=device)
+    inputs = [item for item in (checkpoint, recipe, path) if item is not None]
+    _check_output(output, inputs, overwrite)
+    if pose is None:
+        pose = NativePose.load(checkpoint, device=device)
     _check_acceleration(options.acceleration, pose.device)
     accelerated = options.acceleration != "none"
-    # An older .keras file can lack names learned on the first native run.
-    # Retain those constraints even for a fresh optimizer on new annotations.
-    generator = pose.metadata["train_generator_config"]
-    config = generator["config"].copy()
-    for previous in pose.runs:
-        for key in ("skeleton", "skeleton_names"):
-            value = previous["settings"][key]
-            if value is not None:
-                config.setdefault(key, value)
-    metadata = pose.metadata | {"train_generator_config": generator | {"config": config}}
+    generator = pose.metadata["train_generator_config"] | {"config": pose.generator_config()}
+    metadata = pose.metadata | {"train_generator_config": generator}
     # Pin the same file for the digest, split, and every training and validation
     # pass. Reopening its pathname could silently switch datasets between epochs.
     with path.open("rb") as stream:
@@ -159,7 +217,7 @@ def train(checkpoint, recipe, output, *, device="cpu", resume=False):
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
         stream.seek(0)
         data = PoseData(
-            stream, metadata, dataset=options.dataset, shuffle=False,
+            stream, metadata, dataset=options.dataset, shuffle=options.shuffle,
             random_seed=options.random_seed, validation_split=options.validation_split,
             augmentation=options.augmentation, device=pose.device, fast_targets=accelerated,
         )
@@ -167,7 +225,10 @@ def train(checkpoint, recipe, output, *, device="cpu", resume=False):
         with fast_batch_norm(pose.network) if accelerated else nullcontext():
             _fit(pose, data, path, digest, options, raw, resume)
         _check_annotations(path, initial)
-    pose.save(output)
+    _check_output(output, inputs, overwrite)
+    if provenance is not None:
+        pose.runs[-1]["provenance"] = provenance
+    pose.save(output, overwrite=overwrite)
     return pose
 
 
@@ -180,6 +241,84 @@ def _check_annotations(path, initial):
         or initial.st_ctime_ns != current.st_ctime_ns
     ):
         raise ValueError("Annotations changed during training")
+
+
+def _snapshot(pose, optimizer):
+    """Keep the saved model and matching optimizer independent of later updates."""
+    return deepcopy((pose.network.state_dict(), optimizer.state_dict()))
+
+
+def _check_finite(pose, optimizer):
+    # A finite last loss does not guarantee a finite final update.
+    tensors = list(pose.network.state_dict().values())
+    for slots in optimizer.state.values():
+        tensors.extend((slots["exp_avg"], slots["exp_avg_sq"]))
+    if not torch.stack([torch.isfinite(t).all() for t in tensors]).all():
+        raise ValueError("Nonfinite native model or optimizer state")
+
+
+class _Schedule:
+    def __init__(self, options):
+        self.reduce = options.reduce_lr_on_plateau
+        self.stop = options.early_stopping
+        self.restore = self.stop and self.stop["restore_best_weights"]
+        self.best = None
+        self.state = {}
+
+    def resume(self, previous, pose, optimizer):
+        if previous.get("stopped_early"):
+            raise ValueError("Cannot resume after early stopping. Start a new training run.")
+        if self.reduce or self.stop:
+            self.state = deepcopy(previous["schedule"])
+        if self.restore:
+            self.best = _snapshot(pose, optimizer)
+            if previous["best_epoch"] != previous["epochs"]:
+                # Keep only the latest continuation in the checkpoint.
+                weights, slots = previous.pop("continuation")
+                pose.network.load_state_dict(weights)
+                optimizer.load_state_dict(slots)
+
+    def _improved(self, name, config, metrics, epoch):
+        state = self.state.setdefault(name, {"best": float("inf"), "wait": 0})
+        value = metrics[config["monitor"]]
+        if value < state["best"] - config["min_delta"]:
+            state.update(best=value, best_epoch=epoch, wait=0)
+            return True
+        state["wait"] += 1
+        return False
+
+    def update(self, run, metrics, pose, optimizer):
+        if not (self.reduce or self.stop):
+            return
+        group = optimizer.param_groups[0]
+        lr = group["lr"]
+        epoch = run["epochs"]
+        if self.reduce and not self._improved("reduce_lr_on_plateau", self.reduce, metrics, epoch):
+            state = self.state["reduce_lr_on_plateau"]
+            floor = self.reduce["min_lr"]
+            if state["wait"] >= self.reduce["patience"] and lr > floor:
+                group["lr"] = max(floor, lr * self.reduce["factor"])
+                state["wait"] = 0
+        metrics.update(lr=lr, next_lr=group["lr"])
+        if self.stop:
+            improved = self._improved("early_stopping", self.stop, metrics, epoch)
+            state = self.state["early_stopping"]
+            if improved and self.restore:
+                _check_finite(pose, optimizer)
+                self.best = _snapshot(pose, optimizer)
+            run["best_epoch"] = state["best_epoch"]
+            run["stopped_early"] = not improved and state["wait"] >= self.stop["patience"]
+            metrics.update(best_epoch=state["best_epoch"], wait=state["wait"])
+
+    def finish(self, run, pose, optimizer):
+        if self.state:
+            run["schedule"] = self.state
+        if self.restore and run["best_epoch"] != run["epochs"]:
+            if not run["stopped_early"]:
+                run["continuation"] = _snapshot(pose, optimizer)
+            weights, slots = self.best
+            pose.network.load_state_dict(weights)
+            optimizer.load_state_dict(slots)
 
 
 def _fit(pose, data, path, digest, options, raw, resume):
@@ -196,10 +335,15 @@ def _fit(pose, data, path, digest, options, raw, resume):
         "annotations_sha256": digest,
         "annotations": str(path), "steps_per_epoch": steps, "validation_steps": validation,
         "optimizer": "Adam", "betas": [0.9, 0.999], "epsilon": 1e-7,
-        "loss": "sum_of_head_mse", "shuffle": False,
+        "loss": "sum_of_head_mse",
         "train_index": data.train_index.tolist(), "validation_index": data.val_index.tolist(),
         "skeleton": data.skeleton, "skeleton_names": data.skeleton_names,
     }
+    for key in ("reduce_lr_on_plateau", "early_stopping"):
+        if settings[key] is None:
+            del settings[key]  # Match legacy checkpoint settings.
+        elif settings[key]["monitor"] == "val_loss" and not validation:
+            raise ValueError(f"{key} requires validation data to monitor val_loss")
     if options.augmentation is None:
         # Keep the original settings format for unaugmented native checkpoints.
         settings["augmentation"] = False
@@ -218,6 +362,7 @@ def _fit(pose, data, path, digest, options, raw, resume):
     optimizer = torch.optim.Adam(
         pose.network.parameters(), lr=options.learning_rate, fused=True if accelerated else None
     )
+    schedule = _Schedule(options)
     step = 0
     if resume:
         if not pose.runs or pose.optimizer_state is None:
@@ -225,9 +370,13 @@ def _fit(pose, data, path, digest, options, raw, resume):
         previous = pose.runs[-1]
         # A relocated, byte-identical HDF5 is the same training input.
         relocated = {"epochs": options.epochs, "annotations": str(path)}
+        # Unaccelerated runs still inherit the runtime's TF32 policy.
+        if previous["runtime"].get("tf32") != runtime.get("tf32"):
+            raise ValueError("Resume requires the same TF32 settings")
         if previous["settings"] | relocated != settings:
             raise ValueError("Resume requires the same data and training settings")
         optimizer.load_state_dict(pose.optimizer_state)
+        schedule.resume(previous, pose, optimizer)
         step = previous["steps"]
     run = {
         "training.toml": raw, "settings": settings, "source_sha256": pose.source_sha256,
@@ -235,30 +384,48 @@ def _fit(pose, data, path, digest, options, raw, resume):
         "runtime": runtime,
         "missing_keypoints": "nonfinite, -99999 or (-1, -1) before transforms",
     }
-    for _ in range(options.epochs):
-        # Keras retains the ordered iterator across partial epochs and ends
-        # the last epoch early when the input is exhausted.
-        cursor = step % available
-        count = min(steps, available - cursor)
-        # Close HDF5 before its backing stream, even if a failed step leaves
-        # the suspended generator referenced by a traceback.
-        with closing(
-            data.batches(options.batch_size, start_batch=cursor, start_step=step)
-        ) as batches:
+    # PoseData draws one permutation pair per iterator, including validation.
+    # Replay completed passes without rereading images. If resuming midway
+    # through a pass, recreate its training order before replaying validation.
+    passes, cursor = divmod(step, available)
+    epochs_per_pass = (available + steps - 1) // steps
+    completed = passes * epochs_per_pass
+    partial = (cursor + steps - 1) // steps
+    run.update(epochs=completed + partial, stopped_early=False)
+    if options.shuffle:
+        for _ in range(passes + (completed if validation else 0)):
+            data._order()
+    with ExitStack() as stack:
+        batches = None
+        for _ in range(options.epochs):
+            # Keep the iterator across partial epochs, including shuffled ones.
+            if batches is None:
+                batches = stack.enter_context(closing(
+                    data.batches(options.batch_size, start_batch=cursor, start_step=step)
+                ))
+            count = min(steps, available - cursor)
             loss = _epoch(pose, batches, count, optimizer, step, bf16)
             metrics = {"loss": loss, "steps": count}
-        step += count
-        if validation:
-            with closing(data.batches(options.validation_batch_size, validation=True)) as batches:
-                metrics["val_loss"] = _epoch(pose, batches, validation, None, 0, bf16)
-        run["history"].append(metrics)
-    # A finite last loss does not guarantee a finite final update, particularly
-    # without validation. Check the model and all Adam slots before publishing.
-    tensors = list(pose.network.state_dict().values())
-    for slots in optimizer.state.values():
-        tensors.extend((slots["exp_avg"], slots["exp_avg_sq"]))
-    if not torch.stack([torch.isfinite(t).all() for t in tensors]).all():
-        raise ValueError("Nonfinite native model or optimizer state")
+            step += count
+            cursor += count
+            if cursor == available:
+                stack.close()
+                batches = None
+                cursor = 0
+            if validation:
+                if options.shuffle and partial:
+                    for _ in range(partial):
+                        data._order()
+                    partial = 0
+                with closing(data.batches(options.validation_batch_size, validation=True)) as val:
+                    metrics["val_loss"] = _epoch(pose, val, validation, None, 0, bf16)
+            run["epochs"] += 1
+            schedule.update(run, metrics, pose, optimizer)
+            run["history"].append(metrics)
+            if run["stopped_early"]:
+                break
+    _check_finite(pose, optimizer)
+    schedule.finish(run, pose, optimizer)
     run["steps"] = step
     pose.runs.append(run)
     pose.optimizer_state = optimizer.state_dict()
