@@ -14,21 +14,20 @@ import h5py
 import numpy as np
 
 from deepposekit.cli.operations import (
+    annotation_arrays,
     annotation_summary,
     atomic_output,
     batch_predictor,
-    check_checkpoint_skeleton,
     frame_batches,
     input_file,
     output_file,
 )
-from deepposekit.io import DataGenerator, initialize_dataset
-from deepposekit.io.utils import initialize_skeleton
-from deepposekit.models import load_model
 from deepposekit.utils.keypoints import graph_to_edges
 
 
 def read_skeleton(path):
+    from deepposekit.io.utils import initialize_skeleton
+
     skeleton = initialize_skeleton(str(input_file(path)))
     if (
         skeleton.empty
@@ -116,6 +115,8 @@ def _selected_frames(batches, indices):
 
 
 def _write_dataset(temporary, batches, skeleton):
+    from deepposekit.io import initialize_dataset
+
     with ExitStack() as cleanup:
         file = None
         for samples in batches:
@@ -467,15 +468,9 @@ def prelabel(args):
     output = _annotation_output(
         args.output, args.overwrite, args.annotations, args.model, *dependencies
     )
-    annotation_summary(args.annotations, args.dataset)
-    data = DataGenerator(str(args.annotations), dataset=args.dataset, mode="full")
-    model = load_model(args.model, compile=False)
-    check_checkpoint_skeleton(model, data)
-    predict_batch = batch_predictor(model, args)
-    if data.image_shape != tuple(model.predict_model.input_shape[1:]):
-        raise ValueError("Annotation image shape does not match the checkpoint")
-    if data.keypoints_shape[0] != model.predict_model.output_shape[1]:
-        raise ValueError("Checkpoint and annotations have different keypoint counts")
+    with h5py.File(input_file(args.annotations), "r") as annotations:
+        annotation_arrays(annotations, args.dataset)
+        predict_batch = batch_predictor(args.model, args, annotations=annotations)
     with atomic_output(output, args.overwrite) as temporary:
         with _annotation_copy(
             args.annotations, temporary, args.dataset, output

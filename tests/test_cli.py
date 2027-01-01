@@ -90,6 +90,9 @@ class TerminalTests(unittest.TestCase):
         with (
             patch.object(sys, "argv", ["deepposekit", "doctor"]),
             patch.dict(os.environ, {"KERAS_BACKEND": "tensorflow"}),
+            patch.dict(sys.modules, {"keras": None}),
+            patch("deepposekit.cli.runtime.find_spec", return_value=True),
+            patch("deepposekit.cli.runtime._tensorflow_options"),
             patch("_deepposekit_gpu.prepare_cuda") as setup,
             patch("deepposekit.cli.operations.run") as run,
         ):
@@ -112,6 +115,9 @@ class TerminalTests(unittest.TestCase):
                 patch.object(sys, "orig_argv", [sys.executable, *original]),
                 patch.object(sys, "argv", ["deepposekit/__main__.py", "doctor"]),
                 patch.dict(os.environ, {"KERAS_BACKEND": "tensorflow"}),
+                patch.dict(sys.modules, {"keras": None}),
+                patch("deepposekit.cli.runtime.find_spec", return_value=True),
+                patch("deepposekit.cli.runtime._tensorflow_options"),
                 patch("_deepposekit_gpu.prepare_cuda") as setup,
                 patch("deepposekit.cli.operations.run"),
             ):

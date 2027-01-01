@@ -9,6 +9,7 @@ import tomllib
 import imgaug.augmenters as iaa
 import numpy as np
 
+from deepposekit._augmentation import Augmentation
 from deepposekit.cli.components import builtin_class, named_list
 
 
@@ -28,6 +29,49 @@ _EXAMPLES = {
     "Add": {"value": 10},
     "Multiply": {"mul": 1.1},
 }
+
+
+def configure_augmentation(source, generator, override=None, *, preview=False):
+    """Resolve shared geometric options to an imaug pipeline for training or preview."""
+    table = source.get("augmentation", {})
+    if not isinstance(table, dict):
+        raise ValueError("[augmentation] must be a TOML table")
+    options = dict(table)
+    requested = options.pop("engine", None)
+    engine = override or requested
+    unknown = options.keys() - {"flip_probability", "rotations", "scales"}
+    if unknown:
+        raise ValueError(f"Unknown [augmentation] option(s): {', '.join(sorted(unknown))}")
+    if engine == "none":
+        generator.pop("augmenter", None)
+        if preview:
+            raise ValueError("Augmentation is disabled in this config. Use --augment to override.")
+        return
+    if preview and engine is None:
+        runtime = source.get("runtime", {})
+        if isinstance(runtime, dict) and runtime.get("backend") == "torch":
+            engine = "native"
+    if engine not in (None, "imaug"):
+        if preview:
+            raise ValueError(f"imgaug preview cannot reproduce the {engine!r} augmentation engine")
+        raise ValueError("Keras training supports --augmentation-engine imaug or none")
+    if not options:
+        return
+    if generator.get("augmenter"):
+        raise ValueError("Choose either [generator].augmenter or [augmentation] settings")
+
+    geometric = Augmentation(**options)
+    pipeline = []
+    if geometric.flip_probability:
+        pipeline.append({"name": "FlipAxis", "axis": 1, "p": float(geometric.flip_probability)})
+    if geometric.rotations != (0.0,) or geometric.scales != (1.0,):
+        # Shared positive angles are counterclockwise, imaug uses clockwise.
+        pipeline.append({
+            "name": "Affine", "mode": "reflect",
+            "rotate": [-angle for angle in geometric.rotations],
+            "scale": list(geometric.scales),
+        })
+    generator["augmenter"] = pipeline
 
 
 def _augmenter(data, name, options):
@@ -136,6 +180,8 @@ def _inputs(args):
         generator = config.get("generator", {})
         if not isinstance(generator, dict):
             raise ValueError("[generator] must be a TOML table")
+        if args.augment is None:
+            configure_augmentation(config, generator, preview=True)
     directory = args.config.resolve().parent if args.config is not None else None
     source = read_data_source(data, directory, annotations=args.annotations)
     specifications = (
@@ -144,7 +190,7 @@ def _inputs(args):
         else generator.get("augmenter")
     )
     if not isinstance(specifications, list) or not specifications:
-        raise ValueError("Provide --augment or [generator].augmenter in --config")
+        raise ValueError("Provide --augment, [augmentation] or [generator].augmenter in --config")
     if args.augment is not None and not all(
         isinstance(spec, dict) for spec in specifications
     ):

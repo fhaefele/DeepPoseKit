@@ -23,7 +23,7 @@ import numpy as np
 
 from deepposekit import callbacks
 from deepposekit._runtime import torch_runtime
-from deepposekit.cli.augmentations import build_augmenters
+from deepposekit.cli.augmentations import build_augmenters, configure_augmentation
 from deepposekit.cli.components import (
     builtin_class,
     config_path,
@@ -131,14 +131,16 @@ def _validate_torch_training(compile_options, fit_options):
 
 
 def read_training_config(
-    path, *, for_weights=False, custom_generator=None, custom_generator_args=None
+    path, *, for_weights=False, custom_generator=None, custom_generator_args=None,
+    toml=None, augmentation_engine=None, output_override=None,
 ):
     path = input_file(path).resolve()
-    toml = path.read_bytes()
+    if toml is None:
+        toml = path.read_bytes()
     source = tomllib.loads(toml.decode("utf-8"))
     _validate_keys(
         source,
-        {"data", "generator", "model", "compile", "training", "output"},
+        {"data", "generator", "model", "compile", "training", "output", "runtime", "augmentation"},
         "config",
     )
     data = read_data_source(
@@ -150,6 +152,7 @@ def read_training_config(
     generator = _section(
         source, "generator", _parameters(TrainingGenerator, "generator")
     )
+    configure_augmentation(source, generator, augmentation_engine)
     model = source.get("model", {})
     name = model.get("name", "StackedDenseNet") if isinstance(model, dict) else None
     if not isinstance(name, str) or name not in MODELS:
@@ -189,8 +192,8 @@ def read_training_config(
         if random_seed >= 2**32:
             raise ValueError("[training].random_seed must be < 2**32")
     output_section = _section(source, "output", {"checkpoint"})
-    output = None
-    if not for_weights or "checkpoint" in output_section:
+    output = output_override
+    if output is None and (not for_weights or "checkpoint" in output_section):
         output = config_path(
             output_section.get("checkpoint"), path.parent, "[output].checkpoint"
         )
@@ -383,7 +386,7 @@ class _TrainingBackup(keras.callbacks.BackupAndRestore):
         if run_id is None or not self._completed_path.is_file():
             return False
         with h5py.File(self._completed_path, "r") as weights:
-            if weights.attrs.get("deepposekit_training_run") != run_id:
+            if weights.attrs.get("deepposekit_training_run") not in run_id:
                 raise ValueError(
                     "The completed backup belongs to different inputs or training options. "
                     "Restore the original inputs or use a new backup directory."
@@ -651,7 +654,14 @@ def _training_runtime(network):
     if backend == "torch":
         runtime.update(torch_runtime(next(network.parameters()).device))
     else:
-        runtime["python"] = sys.version.split()[0]
+        import tensorflow as tf
+
+        runtime.update(
+            python=sys.version.split()[0],
+            tensorflow=tf.__version__,
+            tf32=tf.config.experimental.tensor_float_32_execution_enabled(),
+            device=str(keras.ops.zeros(()).device),
+        )
     return runtime
 
 
@@ -818,7 +828,7 @@ def _directory_inputs(source, output):
             yield _input_fingerprint(path.relative_to(source), details)
 
 
-def _training_run_id(config, selected, output):
+def _training_run_ids(config, selected, output, runtime, *, allow_legacy):
     digest = sha256(config.toml)
     inputs = [config.source, *config.data.inputs]
     if config.data.custom_generator is not None:
@@ -834,12 +844,21 @@ def _training_run_id(config, selected, output):
     if config.data.path.is_dir():
         for fingerprint in _directory_inputs(config.data.path, output.resolve()):
             digest.update(json.dumps(fingerprint).encode())
-    return digest.hexdigest()
+    legacy = digest.hexdigest()
+    # CLI overrides can change the run without modifying its TOML.
+    options = {key: runtime.get(key) for key in ("keras_backend", "device", "tf32")}
+    options["augmenter"] = config.generator_options.get("augmenter", [])
+    digest.update(json.dumps(options, sort_keys=True).encode())
+    current = digest.hexdigest()
+    return (current, legacy) if allow_legacy else (current,)
 
 
 def train(args):
     config = read_training_config(
         args.config,
+        toml=getattr(args, "config_toml", None),
+        augmentation_engine=getattr(args, "augmentation_engine", None),
+        output_override=getattr(args, "output", None),
         custom_generator=args.custom_generator,
         custom_generator_args=args.custom_generator_args,
     )
@@ -887,7 +906,15 @@ def train(args):
                 name == "BackupAndRestore"
                 for name, _ in named_list(fit["callbacks"], "[training].callbacks")
             ):
-                run_id = _training_run_id(config, selected, output)
+                run_id = _training_run_ids(
+                    config, selected, output, record.settings["runtime"],
+                    allow_legacy=(
+                        getattr(args, "device", "auto") == "auto"
+                        and getattr(args, "precision", "default") == "default"
+                        and getattr(args, "augmentation_engine", None) is None
+                        and keras.config.backend() == "torch"
+                    ),
+                )
             fit["callbacks"], recovered = _callback_list(
                 config,
                 selected,
@@ -920,7 +947,7 @@ def train(args):
             for backup in backups:
                 backup.store_completed(
                     model.train_model,
-                    run_id,
+                    run_id[0],
                     model._training_files[TRAINING_SETTINGS_ENTRY],
                 )
         model.save(output, overwrite=args.overwrite)

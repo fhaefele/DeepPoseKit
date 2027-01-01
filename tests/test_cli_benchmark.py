@@ -1,0 +1,193 @@
+"""Offline checks for process isolation and benchmark output handling."""
+
+import json
+import sys
+import unittest
+from argparse import ArgumentParser
+from contextlib import redirect_stdout
+from hashlib import sha256
+from io import StringIO
+from pathlib import Path
+from subprocess import CompletedProcess
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from deepposekit.cli import benchmark
+
+
+class BenchmarkTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.config = root / "training.toml"
+        self.checkpoint = root / "model.keras"
+        self.checkpoint.write_bytes(b"initial")
+        self.config.write_text('[output]\ncheckpoint = "model.keras"\n')
+        self.output = root / "results"
+        self.parser = ArgumentParser()
+        benchmark.configure(self.parser)
+        self.process = self.enterContext(
+            patch.object(benchmark.subprocess, "run", side_effect=self.execute)
+        )
+
+    @staticmethod
+    def execute(command, *, stdout=None, stderr=None, **kwargs):
+        if command[3] == "inspect":
+            return CompletedProcess(command, 0, stdout=b'{"runtime":{"device":"cpu"}}')
+        output = Path(command[command.index("--output") + 1])
+        output.write_text(
+            '{"mean_error_px": 2.5}' if command[3] == "evaluate" else "ok"
+        )
+        return CompletedProcess(command, 0)
+
+    def invoke(self, *options, module=None):
+        args = self.parser.parse_args(
+            [str(self.config), "--output-dir", str(self.output), *options]
+        )
+        args.cuda_module = module
+        with redirect_stdout(StringIO()) as stdout:
+            status = benchmark.run(args)
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report, json.loads((self.output / "report.json").read_text()))
+        return status, report["runs"]
+
+    def test_all_use_shared_inputs_and_distinct_outputs(self):
+        holdout = self.output.parent / "holdout.h5"
+        holdout.touch()
+        self.config.write_text('[data]\ndataset = "frames"\n')
+        original = self.config.read_bytes()
+        status, runs = self.invoke(
+            "--backends",
+            "all",
+            "--device",
+            "cpu",
+            "--validation",
+            str(holdout),
+            "--init-from",
+            str(self.checkpoint),
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            {run["backend"] for run in runs},
+            {"torch", "keras-torch", "keras-tensorflow"},
+        )
+        self.assertEqual(self.process.call_count, 9)
+        for index, run in enumerate(runs):
+            backend = run["backend"]
+            suffix = ".pt" if backend == "torch" else ".keras"
+            checkpoint = str(self.output / (backend + suffix))
+            calls = self.process.call_args_list[index * 3 : index * 3 + 3]
+            train, inspect, evaluate = [call.args[0] for call in calls]
+            self.assertEqual(inspect[3:5], ["inspect", checkpoint])
+            self.assertIn("--training-settings", inspect)
+            self.assertEqual(
+                calls[0].kwargs["env"]["DPK_BENCHMARK_CONFIG_SHA256"],
+                sha256(original).hexdigest(),
+            )
+            self.assertIsNone(calls[2].kwargs["env"])
+            self.assertIn("--dataset=frames", evaluate)
+            self.assertEqual(run["runtime"]["device"], "cpu")
+            self.assertEqual(run["runtime"]["precision"], "fp32")
+            for command in (train, evaluate):
+                self.assertEqual(command[:3], [sys.executable, "-m", "deepposekit"])
+                self.assertEqual(command[command.index("--backend") + 1], backend)
+                self.assertEqual(command[command.index("--device") + 1], "cpu")
+                self.assertNotIn("--overwrite", command)
+            self.assertEqual(train[3:5], ["train", str(self.config)])
+            self.assertEqual(
+                train[train.index("--init-from") + 1], str(self.checkpoint)
+            )
+            self.assertEqual(evaluate[3:6], ["evaluate", checkpoint, str(holdout)])
+            self.assertEqual(run["train"]["output"], checkpoint)
+            self.assertGreaterEqual(run["train"]["elapsed_seconds"], 0)
+            self.assertEqual(run["evaluate"]["metrics"]["mean_error_px"], 2.5)
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertEqual(self.checkpoint.read_bytes(), b"initial")
+
+    def test_failure_is_reported_and_next_backend_still_runs(self):
+        def execute(command, *, stdout=None, stderr=None, **kwargs):
+            if "keras-tensorflow" in command:
+                stdout.write(b"missing backend")
+                return CompletedProcess(command, 1)
+            return self.execute(command, stdout=stdout, stderr=stderr)
+
+        self.process.side_effect = execute
+        status, runs = self.invoke(
+            "--backends", "keras-tensorflow", "torch", module="wrapper"
+        )
+        self.assertEqual(status, 1)
+        self.assertEqual(runs[0]["train"]["error"], "missing backend")
+        self.assertEqual(runs[1]["train"]["returncode"], 0)
+        self.assertEqual(self.process.call_args.args[0][2], "wrapper")
+
+    def test_launch_failure_and_invalid_evaluation_are_reported(self):
+        def execute(command, *, stdout=None, stderr=None, **kwargs):
+            if "keras-tensorflow" in command:
+                raise OSError("launch failed")
+            if command[3] != "evaluate":
+                return self.execute(command)
+            output = Path(command[command.index("--output") + 1])
+            output.write_text("invalid")
+            return CompletedProcess(command, 0)
+
+        self.process.side_effect = execute
+        status, runs = self.invoke(
+            "--backends", "keras-tensorflow", "torch", "--validation", str(self.config)
+        )
+        self.assertEqual(status, 1)
+        self.assertEqual(runs[0]["train"]["error"], "launch failed")
+        self.assertNotIn("evaluate", runs[0])
+        self.assertIn("Invalid evaluation JSON", runs[1]["evaluate"]["error"])
+
+    def test_nonwriting_callbacks_and_runtime_device(self):
+        self.config.write_text(
+            '[runtime]\ndevice="cpu"\n[training]\n'
+            'callbacks=["TerminateOnNaN", {name="EarlyStopping"}, "ReduceLROnPlateau"]'
+        )
+        status, _ = self.invoke("--backends", "torch")
+        self.assertEqual(status, 0)
+        command = self.process.call_args_list[0].args[0]
+        self.assertEqual(command[command.index("--device") + 1], "cpu")
+
+    def test_missing_runtime_fails_before_evaluation(self):
+        def execute(command, **kwargs):
+            if command[3] == "inspect":
+                return CompletedProcess(command, 0, stdout=b"{}")
+            return self.execute(command, **kwargs)
+
+        self.process.side_effect = execute
+        status, runs = self.invoke("--backends", "torch", "--validation", str(self.config))
+        self.assertEqual(status, 1)
+        self.assertIn("Cannot inspect training settings", runs[0]["train"]["error"])
+        self.assertNotIn("evaluate", runs[0])
+
+    def test_effective_precision_from_checkpoint(self):
+        for tf32, acceleration, expected in (
+            ({"matmul": True, "cudnn": False}, "none", "mixed"),
+            ({"matmul": True, "cudnn": True}, "none", "tf32"),
+            (True, "none", "tf32"),
+            (False, "bf16", "bf16"),
+        ):
+            with self.subTest(tf32=tf32, acceleration=acceleration):
+                record = {
+                    "runtime": {"device": "cuda:0", "tf32": tf32},
+                    "settings": {"acceleration": acceleration},
+                }
+                self.process.side_effect = None
+                self.process.return_value = CompletedProcess([], 0, json.dumps(record))
+                runtime = benchmark._training_runtime([], self.checkpoint, "torch")
+                self.assertEqual(runtime["precision"], expected)
+                self.assertEqual(runtime["tf32"], tf32)
+
+    def test_preflight_leaves_existing_files_alone(self):
+        for choices in (["all", "torch"], ["torch", "torch"]):
+            with self.assertRaisesRegex(ValueError, "distinct"):
+                self.invoke("--backends", *choices)
+        self.output.mkdir()
+        with self.assertRaises(FileExistsError):
+            self.invoke()
+        self.config.write_text('[training]\ncallbacks = [{name="CSVLogger"}]')
+        with self.assertRaisesRegex(ValueError, "callbacks"):
+            self.invoke()
+        self.process.assert_not_called()

@@ -184,6 +184,55 @@ class ReviewTools(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "axis must be"):
             build_augmenters(data, [{"name": "FlipAxis", "axis": 2, "p": 1.0}])
 
+    def test_shared_augmentation_matches_keras_and_seeded_preview(self):
+        from deepposekit.cli.training import read_training_config
+
+        config = self.path / "shared.toml"
+        data = '[data]\nannotations = "annotations.h5"\n'
+        config.write_text(data + """
+[augmentation]
+engine = "imaug"
+flip_probability = 1.0
+rotations = [-12, 6]
+scales = [0.9, 1.1]
+""")
+        expected = [
+            {"name": "FlipAxis", "axis": 1, "p": 1.0},
+            {"name": "Affine", "mode": "reflect", "rotate": [12, -6], "scale": [0.9, 1.1]},
+        ]
+        parsed = read_training_config(config, for_weights=True)
+        self.assertEqual(parsed.generator_options["augmenter"], expected)
+        preview = ("imgaug", "preview", "--config", config, "--samples", 2, "--seed", 7)
+        shared = self.path / "shared.png"
+        self.succeeds(*preview, "--output", shared)
+
+        legacy = """
+[generator]
+augmenter = [
+    {name = "FlipAxis", axis = 1, p = 1.0},
+    {name = "Affine", mode = "reflect", rotate = [12.0, -6.0], scale = [0.9, 1.1]},
+]
+"""
+        config.write_text(data + legacy)
+        explicit = self.path / "explicit.png"
+        self.succeeds(*preview, "--output", explicit)
+        self.assertEqual(shared.read_bytes(), explicit.read_bytes())
+
+        output = self.path / "disabled.png"
+        config.write_text(data + legacy + '\n[augmentation]\nengine = "none"\n')
+        self.assertNotIn("augmenter", read_training_config(config, for_weights=True).generator_options)
+        code, _, error = invoke(*preview, "--output", output)
+        self.assertEqual(code, 1)
+        self.assertIn("disabled", error)
+        self.assertFalse(output.exists())
+
+        config.write_text(data + legacy + '\n[augmentation]\nengine = "native"\n')
+        code, _, error = invoke(*preview, "--output", output)
+        self.assertEqual(code, 1)
+        self.assertIn("native", error)
+        self.assertFalse(output.exists())
+        self.succeeds(*preview, "--augment", '{name="Add", value=10}', "--output", output)
+
     def test_saved_overlay_geometry_trace_and_failed_replacement(self):
         reader = self.path / "reader.py"
         reader.write_text(
