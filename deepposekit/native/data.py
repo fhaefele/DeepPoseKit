@@ -1,5 +1,6 @@
 """Keras-free batches from DeepPoseKit HDF5 annotations."""
 
+import math
 import warnings
 
 import h5py
@@ -8,10 +9,48 @@ import torch
 
 from deepposekit.utils.io import epoch_order, read_skeleton_names, split_indices
 from deepposekit.utils.keypoints import (
-    graph_to_edges, normalize_missing_keypoints, training_confidence_maps,
+    MISSING_KEYPOINT, graph_to_edges, normalize_missing_keypoints, training_confidence_maps,
 )
 
 from .augmentation import augment
+
+
+def _local_targets(images, keypoints, output_shape, sigma):
+    """Draw only pixels that can survive the final float32 cast."""
+    height, width = output_shape[:2]
+    # Keep unusual sigma types and underflowing denominators on the reference
+    # path. A window covering the entire output offers no spatial savings.
+    if not (
+        type(sigma) in (int, float)
+        and 0 < sigma < max(height, width) / 15
+        and sigma ** 2 >= np.finfo(float).tiny
+    ):
+        return None
+
+    missing = (keypoints == MISSING_KEYPOINT).all(axis=-1)
+    points = keypoints.copy()
+    points[..., 1] *= height / images.shape[1]
+    points[..., 0] *= width / images.shape[2]
+    if not np.isfinite(points).all():
+        return None
+
+    # 255 * exp(-15**2 / 2) < 2**-150, half the smallest float32 subnormal.
+    # Evaluate in float64 up to and including the scale, as in draw_keypoints.
+    radius = math.ceil(15 * sigma)
+    targets = np.zeros((len(images), height, width, points.shape[1]), np.float32)
+    rows, cols = np.arange(height), np.arange(width)
+    for sample, channel in zip(*np.nonzero(~missing)):
+        x, y = points[sample, channel]
+        col, row = math.floor(x), math.floor(y)
+        left, right = max(0, col - radius), min(width, col + radius + 1)
+        top, bottom = max(0, row - radius), min(height, row + radius + 1)
+        if right <= left or bottom <= top:
+            continue
+        squared = (rows[top:bottom, None] - y) ** 2 + (cols[None, left:right] - x) ** 2
+        targets[sample, top:bottom, left:right, channel] = (
+            np.exp(-squared / (2 * sigma ** 2)) * 255
+        )
+    return targets
 
 
 class PoseData:
@@ -19,7 +58,7 @@ class PoseData:
 
     def __init__(
         self, annotations, metadata, *, validation_split, random_seed, shuffle,
-        dataset="images", augmentation=None, device="cpu",
+        dataset="images", augmentation=None, device="cpu", fast_targets=False,
     ):
         if not 0 <= validation_split < 1:
             raise ValueError("validation_split must be >= 0 and < 1")
@@ -30,6 +69,7 @@ class PoseData:
             None if augmentation is None or augmentation.is_identity else augmentation
         )
         self.device = device
+        self.fast_targets = fast_targets
         self.random_seed = random_seed
         self._rng = np.random.RandomState(random_seed)
         config = metadata["train_generator_config"]["config"]
@@ -90,6 +130,16 @@ class PoseData:
     def _order(self):
         return epoch_order(self.n_train, self.n_validation, self.shuffle, self._rng)
 
+    def _targets(self, images, keypoints):
+        if self.fast_targets and not self.use_graph:
+            targets = _local_targets(images, keypoints, self.output_shape, self.output_sigma)
+            if targets is not None:
+                return targets
+        return training_confidence_maps(
+            images, keypoints, self.graph, self.output_shape, self.use_graph,
+            self.output_sigma, self.graph_scale, dtype=np.float32,
+        )
+
     def batches(self, batch_size, *, validation=False, start_batch=0, start_step=0):
         """Yield complete batches of NHWC images and one NHWC target for all heads."""
         if type(batch_size) is not int or batch_size < 1:
@@ -114,8 +164,4 @@ class PoseData:
                 else:
                     inputs = torch.from_numpy(x)
                 # Confidence maps only need image dimensions. Keep device pixels in place.
-                targets = training_confidence_maps(
-                    x, y, self.graph, self.output_shape, self.use_graph,
-                    self.output_sigma, self.graph_scale, dtype=np.float32,
-                )
-                yield inputs, torch.from_numpy(targets)
+                yield inputs, torch.from_numpy(self._targets(x, y))

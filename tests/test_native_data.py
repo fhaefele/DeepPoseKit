@@ -7,7 +7,8 @@ import numpy as np
 import torch
 
 from deepposekit.io import DataGenerator, TrainingGenerator
-from deepposekit.native.data import PoseData
+from deepposekit.native.data import PoseData, _local_targets
+from deepposekit.utils.keypoints import MISSING_KEYPOINT, training_confidence_maps
 
 
 class NativeDataTests(unittest.TestCase):
@@ -36,9 +37,43 @@ class NativeDataTests(unittest.TestCase):
             **self.options,
         )
 
-    def native(self, config):
+    def native(self, config, **kwargs):
         metadata = {"train_generator_config": {"config": config}}
-        return PoseData(self.path, metadata, dataset="camera", **self.options)
+        return PoseData(self.path, metadata, dataset="camera", **self.options, **kwargs)
+
+    def test_local_targets_match_full_float32_maps_including_tails(self):
+        images = np.zeros((2, 128, 288, 1), dtype=np.uint8)
+        shape = (64, 96)
+        for dtype in (np.float32, np.float64):
+            points = np.array([
+                [[96, 64], [287.7, 127.9], [MISSING_KEYPOINT] * 2],
+                [[-1, -1], [298.1, 21.3], [-1000, 1000]],
+            ], dtype=dtype)
+            for sigma in (0.25, 1.25, 2.7):
+                with self.subTest(dtype=dtype, sigma=sigma):
+                    expected = training_confidence_maps(
+                        images, points, None, shape, False, sigma, 1, dtype=np.float32,
+                    )
+                    actual = _local_targets(images, points, shape, sigma)
+                    self.assertEqual(actual.dtype, np.float32)
+                    np.testing.assert_array_equal(actual, expected)
+
+    def test_fast_targets_preserve_batches_and_fall_back_for_graphs(self):
+        for graph in (False, True):
+            config = self.generator(graph).get_config() | {"output_sigma": 0.25}
+            expected = self.native(config)
+            actual = self.native(config, fast_targets=True)
+            for validation in (False, True):
+                for (_, y), (_, fast_y) in zip(
+                    expected.batches(2, validation=validation),
+                    actual.batches(2, validation=validation),
+                ):
+                    self.assertTrue(torch.equal(y, fast_y))
+
+    def test_local_targets_decline_extreme_sigmas(self):
+        for sigma in (0, 1e-200, 1e200, np.nan, np.inf):
+            with self.subTest(sigma=sigma):
+                self.assertIsNone(_local_targets(None, None, (64, 64), sigma))
 
     def test_seeded_split_and_full_batches_match_training_generator(self):
         for graph in (False, True):
