@@ -249,6 +249,70 @@ class BenchmarkTests(unittest.TestCase):
 
 
 class BenchmarkStreamTests(unittest.TestCase):
+    def test_interrupted_training_finishes_cleanup_and_drains_output(self):
+        class Interrupt(StringIO):
+            def write(self, text):
+                if "ready" in text:
+                    raise KeyboardInterrupt
+                return super().write(text)
+
+        # Simulate both processes receiving Ctrl+C without signalling the test runner.
+        script = r"""
+import os, sys, time
+from pathlib import Path
+try:
+    os.write(2, b"ready\n")
+    raise KeyboardInterrupt
+except KeyboardInterrupt:
+    sys.exit(130)
+finally:
+    time.sleep(0.3)
+    sys.stderr.write("x" * 131072)
+    sys.stderr.flush()
+    Path(sys.argv[1]).touch()
+"""
+        with TemporaryDirectory() as directory:
+            cleaned = Path(directory) / "cleaned"
+            log = Path(directory) / "torch.train.log"
+            with redirect_stderr(Interrupt()), self.assertRaises(KeyboardInterrupt):
+                benchmark._execute(
+                    [sys.executable, "-B", "-c", script, str(cleaned)],
+                    Path(directory) / "torch.pt", log, {}, progress="torch",
+                )
+            self.assertTrue(cleaned.exists())
+            self.assertEqual(log.read_bytes(), b"ready\n" + b"x" * 131072)
+
+    def test_surviving_worker_does_not_hold_trainer_output_open(self):
+        # The worker inherits the log and waits for its parent's result to
+        # be processed. A pipe reader waiting for EOF would deadlock here.
+        worker = """
+import sys, time
+from pathlib import Path
+ack = Path(sys.argv[1])
+deadline = time.monotonic() + 5
+while ack.parent.exists() and not ack.exists():
+    if time.monotonic() >= deadline:
+        print("worker timed out", flush=True)
+        break
+    time.sleep(0.02)
+"""
+        script = """
+import subprocess, sys
+subprocess.Popen([sys.executable, "-B", "-c", sys.argv[1], sys.argv[2]])
+sys.exit(7)
+"""
+        with TemporaryDirectory() as directory:
+            ack = Path(directory) / "seen"
+            log = Path(directory) / "torch.train.log"
+            with redirect_stderr(StringIO()):
+                stage = benchmark._execute(
+                    [sys.executable, "-B", "-c", script, worker, str(ack)],
+                    Path(directory) / "torch.pt", log, {}, progress="torch",
+                )
+            ack.touch()
+            self.assertEqual(stage["returncode"], 7)
+            self.assertEqual(stage["error"], "Process exited with code 7")
+
     def test_partial_updates_are_live_and_log_preserves_bytes_on_failure(self):
         with TemporaryDirectory() as directory:
             ack = Path(directory) / "seen"

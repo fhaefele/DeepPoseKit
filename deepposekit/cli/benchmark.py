@@ -65,22 +65,40 @@ def _run_logged(command, *, stdout, env, progress):
 
     print(f"Training {progress}", file=sys.stderr, flush=True)
     decoder = getincrementaldecoder("utf-8")(errors="replace")
-    with subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env
+    # Follow the log with a separate offset. A worker that outlives the
+    # trainer may keep stdout open, so pipe EOF cannot signal completion.
+    with open(stdout.name, "rb") as reader, subprocess.Popen(
+        command, stdout=stdout, stderr=subprocess.STDOUT, env=env
     ) as process:
         try:
-            # Progress bars can update many times without a newline.
-            while chunk := process.stdout.read1(65536):
-                stdout.write(chunk)
-                stdout.flush()
-                sys.stderr.write(decoder.decode(chunk))
-                sys.stderr.flush()
-            sys.stderr.write(decoder.decode(b"", final=True))
-            sys.stderr.flush()
-            return process.wait()
-        except BaseException:
-            process.kill()
+            while True:
+                try:
+                    code = process.wait(timeout=0.1)
+                except subprocess.TimeoutExpired:
+                    code = None
+                # Bound this pass even if a descendant is still writing.
+                end = os.fstat(reader.fileno()).st_size
+                while reader.tell() < end:
+                    chunk = reader.read(min(end - reader.tell(), 65536))
+                    if not chunk:
+                        break
+                    sys.stderr.write(decoder.decode(chunk))
+                    sys.stderr.flush()
+                if code is not None:
+                    sys.stderr.write(decoder.decode(b"", final=True))
+                    sys.stderr.flush()
+                    return code
+        except KeyboardInterrupt:
+            # The foreground child receives Ctrl+C too. Allow it to close
+            # data loaders and remove temporary checkpoints before forcing exit.
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
             raise
+        finally:
+            if process.returncode is None:
+                process.kill()
 
 
 def _execute(command, output, log, inputs, *, env=None, progress=None):
