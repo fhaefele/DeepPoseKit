@@ -257,7 +257,7 @@ scales = [0.8, 1.1]
         self.assertTrue(torch.isfinite(cpu.predict(self.frames[:2])).all())
         original_epoch = training._epoch
 
-        def check_start(pose, batches, count, optimizer=None, start=0, bf16=False):
+        def check_start(pose, batches, count, optimizer=None, start=0, bf16=False, progress=None):
             if optimizer is not None:
                 self.assertEqual(start, 3)
                 # Compare the actual optimizer handed to the first resumed step,
@@ -268,7 +268,7 @@ scales = [0.8, 1.1]
                 torch.testing.assert_close(
                     pose.network.state_dict(), trained.network.state_dict(), rtol=0, atol=0
                 )
-            return original_epoch(pose, batches, count, optimizer, start, bf16)
+            return original_epoch(pose, batches, count, optimizer, start, bf16, progress)
 
         with patch.object(training, "_epoch", side_effect=check_start):
             resumed = train(

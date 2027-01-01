@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import unittest
@@ -39,14 +39,16 @@ min_delta = 1e15
 restore_best_weights = true
 """
 
-        def fit(epochs, filename, source=None):
+        def fit(epochs, filename, source=None, **kwargs):
             self.recipe.write_text(f"epochs = {epochs}\n" + recipe)
             return train(
                 source or self.source, self.recipe, self.root / filename,
-                resume=source is not None,
+                resume=source is not None, **kwargs,
             )
 
-        best = fit(1, "best.pt")
+        with redirect_stderr(StringIO()) as quiet:
+            best = fit(1, "best.pt")
+        self.assertNotIn("Epoch ", quiet.getvalue())
         with patch.object(data, "augment", wraps=data.augment) as augment:
             first = fit(2, "first.pt")
             self.assertIn("continuation", first.runs[-1])
@@ -57,7 +59,14 @@ restore_best_weights = true
             self.assertNotIn("continuation", report)
             self.assertEqual(report["best_epoch"], 1)
             fit(2, "second.pt", self.root / "first.pt")
-            fit(8, "resumed.pt", self.root / "second.pt")
+            with redirect_stderr(StringIO()) as progress:
+                fit(8, "resumed.pt", self.root / "second.pt", verbose=2)
+            lines = progress.getvalue().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertIn("Epoch 5/12", lines[0])
+            self.assertIn("lr: 0.0002", lines[0])
+            self.assertIn("Epoch 6/12", lines[1])
+            self.assertIn("best_epoch: 1 - early stopping", lines[1])
         self.assertEqual([call.kwargs["seed"] for call in augment.call_args_list], list(range(1, 7)))
         resumed = NativePose.load(self.root / "resumed.pt")
         full = fit(8, "full.pt")
@@ -73,6 +82,19 @@ restore_best_weights = true
             torch.testing.assert_close(pose.optimizer_state, best.optimizer_state, rtol=0, atol=0)
         with self.assertRaisesRegex(ValueError, "after early stopping"):
             fit(1, "invalid.pt", self.root / "resumed.pt")
+
+    def test_auto_progress_throttles_and_counts_partial_epochs(self):
+        self.recipe.write_text(self.recipe.read_text() + "steps_per_epoch = 2\nepochs = 2\n")
+        with redirect_stderr(StringIO()) as progress:
+            progress.isatty = lambda: True
+            with patch("deepposekit.native.training.monotonic", return_value=1):
+                train(self.source, self.recipe, self.root / "live.pt", verbose="auto")
+        lines = progress.getvalue().splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertIn("Epoch 1/2 - 1/2 - loss:", lines[0])
+        self.assertIn("Epoch 1/2 - 2/2 - loss:", lines[1])
+        self.assertIn("Epoch 2/2 - 1/1 - loss:", lines[3])
+        self.assertIn(" - 0.00s", lines[3])
 
     def test_unaccelerated_resume_checks_runtime_tf32(self):
         first = self.root / "first.pt"

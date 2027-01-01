@@ -8,6 +8,8 @@ from itertools import islice
 from math import isfinite, sqrt
 import os
 from pathlib import Path
+import sys
+from time import monotonic
 import tomllib
 import warnings
 
@@ -134,7 +136,47 @@ def _check_acceleration(mode, device):
             raise ValueError("TF32 requires an Ampere or newer GPU and cuDNN TF32 enabled")
 
 
-def _epoch(pose, batches, count, optimizer=None, start=0, bf16=False):
+class _Progress:
+    """Report running and final epoch metrics without touching device tensors."""
+
+    def __init__(self, verbose):
+        self.stream = sys.stderr
+        if verbose == "auto":
+            verbose = 1 if self.stream.isatty() else 2
+        if type(verbose) is not int or verbose not in (0, 1, 2):
+            raise ValueError("verbose must be 0, 1, 2 or 'auto'")
+        self.verbose = verbose
+
+    def begin(self, epoch, epochs, steps, lr):
+        self.label = f"Epoch {epoch}/{epochs}"
+        self.steps = steps
+        self.lr = lr
+        self.started = monotonic()
+        self.last = None
+
+    def batch(self, step, loss):
+        now = monotonic()
+        if self.last is not None and now - self.last < 0.2:
+            return
+        self.last = now
+        print(
+            f"{self.label} - {step}/{self.steps} - loss: {loss:.6g}",
+            end="\r" if self.stream.isatty() else "\n", file=self.stream, flush=True,
+        )
+
+    def finish(self, metrics, stopped):
+        message = f"{self.label} - {self.steps}/{self.steps} - loss: {metrics['loss']:.6g}"
+        if "val_loss" in metrics:
+            message += f" - val_loss: {metrics['val_loss']:.6g}"
+        message += f" - lr: {self.lr:.6g} - {monotonic() - self.started:.2f}s"
+        if "best_epoch" in metrics:
+            message += f" - best_epoch: {metrics['best_epoch']}"
+        if stopped:
+            message += " - early stopping"
+        print(message, file=self.stream, flush=True)
+
+
+def _epoch(pose, batches, count, optimizer=None, start=0, bf16=False, progress=None):
     training = optimizer is not None
     pose.network.train(training)
     total = 0.0
@@ -164,6 +206,8 @@ def _epoch(pose, batches, count, optimizer=None, start=0, bf16=False):
                 group["eps"] = 1e-7 / sqrt(1 - group["betas"][1] ** step)
                 optimizer.step()
             total += value
+            if progress is not None:
+                progress.batch(step - start, total / (step - start))
     return total / count
 
 
@@ -177,7 +221,7 @@ def _check_output(output, inputs, overwrite):
 
 def train(
     checkpoint, recipe, output, *, device="cpu", resume=False, overwrite=False,
-    pose=None, options=None, provenance=None,
+    pose=None, options=None, provenance=None, verbose=0,
 ):
     """Fine-tune a .keras or .pt file. Resume continues Adam at an epoch boundary.
 
@@ -186,10 +230,14 @@ def train(
     the final epoch instead and cannot continue after early stopping.
     The CLI can pass a loaded pose and options=(raw_recipe_bytes, Recipe).
 
+    Progress goes to stderr. Set verbose to 0 for silence, 1 for live batches,
+    2 for epoch summaries, or "auto" for live batches only on a terminal.
+
     The optional TOML field acceleration selects BF16 autocast ("bf16") or
     uses the caller's enabled cuDNN TF32 mode ("tf32") on NVIDIA CUDA.
     The default ("none") preserves the original implementation and precision.
     """
+    progress = _Progress(verbose)
     recipe = Path(recipe)
     output = Path(output)
     if output.suffix != ".pt" or not output.parent.is_dir():
@@ -223,7 +271,7 @@ def train(
         )
         _check_annotations(path, initial)
         with fast_batch_norm(pose.network) if accelerated else nullcontext():
-            _fit(pose, data, path, digest, options, raw, resume)
+            _fit(pose, data, path, digest, options, raw, resume, progress)
         _check_annotations(path, initial)
     _check_output(output, inputs, overwrite)
     if provenance is not None:
@@ -321,7 +369,7 @@ class _Schedule:
             optimizer.load_state_dict(slots)
 
 
-def _fit(pose, data, path, digest, options, raw, resume):
+def _fit(pose, data, path, digest, options, raw, resume, progress):
     available = data.n_train // options.batch_size
     steps = options.steps_per_epoch or available
     validation = data.n_validation // options.validation_batch_size
@@ -397,14 +445,20 @@ def _fit(pose, data, path, digest, options, raw, resume):
             data._order()
     with ExitStack() as stack:
         batches = None
-        for _ in range(options.epochs):
+        epochs = run["epochs"] + options.epochs
+        for epoch in range(run["epochs"] + 1, epochs + 1):
             # Keep the iterator across partial epochs, including shuffled ones.
             if batches is None:
                 batches = stack.enter_context(closing(
                     data.batches(options.batch_size, start_batch=cursor, start_step=step)
                 ))
             count = min(steps, available - cursor)
-            loss = _epoch(pose, batches, count, optimizer, step, bf16)
+            if progress.verbose:
+                progress.begin(epoch, epochs, count, optimizer.param_groups[0]["lr"])
+            loss = _epoch(
+                pose, batches, count, optimizer, step, bf16,
+                progress=progress if progress.verbose == 1 else None,
+            )
             metrics = {"loss": loss, "steps": count}
             step += count
             cursor += count
@@ -419,9 +473,11 @@ def _fit(pose, data, path, digest, options, raw, resume):
                     partial = 0
                 with closing(data.batches(options.validation_batch_size, validation=True)) as val:
                     metrics["val_loss"] = _epoch(pose, val, validation, None, 0, bf16)
-            run["epochs"] += 1
+            run["epochs"] = epoch
             schedule.update(run, metrics, pose, optimizer)
             run["history"].append(metrics)
+            if progress.verbose:
+                progress.finish(metrics, run["stopped_early"])
             if run["stopped_early"]:
                 break
     _check_finite(pose, optimizer)
