@@ -67,11 +67,28 @@ def configure_augmentation(source, generator, override=None, *, preview=False):
     if geometric.rotations != (0.0,) or geometric.scales != (1.0,):
         # Shared positive angles are counterclockwise, imaug uses clockwise.
         pipeline.append({
-            "name": "Affine", "mode": "reflect",
+            "name": "PixelCenteredAffine", "mode": "reflect",
             "rotate": [-angle for angle in geometric.rotations],
             "scale": list(geometric.scales),
         })
     generator["augmenter"] = pipeline
+
+
+class _PixelCenteredAffine(iaa.Affine):
+    """Keep integer keypoints on pixel centers for shared geometric transforms."""
+
+    def _augment_batch_(self, batch, random_state, parents, hooks):
+        # imaug's Affine treats keypoints as edge coordinates. Change frames
+        # only for this operation, since FlipAxis already uses pixel centers.
+        if batch.keypoints is None:
+            return super()._augment_batch_(batch, random_state, parents, hooks)
+        for points in batch.keypoints:
+            points.shift_(x=0.5, y=0.5)
+        try:
+            return super()._augment_batch_(batch, random_state, parents, hooks)
+        finally:
+            for points in batch.keypoints:
+                points.shift_(x=-0.5, y=-0.5)
 
 
 def _augmenter(data, name, options):
@@ -86,6 +103,8 @@ def _augmenter(data, name, options):
         from deepposekit.augment import FlipAxis
 
         return FlipAxis(data, **options)
+    if name == "PixelCenteredAffine":
+        return _PixelCenteredAffine(**options)
     return builtin_class(iaa, name, iaa.Augmenter)(**options)
 
 

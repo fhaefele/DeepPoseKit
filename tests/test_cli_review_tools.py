@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import tomllib
 import unittest
+from unittest.mock import patch
 
 import cv2
 import h5py
@@ -184,7 +185,33 @@ class ReviewTools(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "axis must be"):
             build_augmenters(data, [{"name": "FlipAxis", "axis": 2, "p": 1.0}])
 
+    def test_shared_affine_uses_pixel_centers_without_changing_legacy_affine(self):
+        from deepposekit.cli.augmentations import configure_augmentation
+
+        image = np.zeros((1, 8, 8, 1), np.uint8)
+        image[0, 2, 1] = 255
+        points = np.array([[[1., 2.]]])
+        generator = {}
+        configure_augmentation({"augmentation": {"rotations": [180]}}, generator)
+        shared, = build_augmenters(None, generator["augmenter"])
+        legacy, = build_augmenters(None, [{"name": "Affine", "rotate": 180}])
+        for affine, expected in ((shared, [6, 5]), (legacy, [7, 6])):
+            images, labels = affine(images=image.copy(), keypoints=points.copy())
+            self.assertEqual(images[0, 5, 6, 0], 255)
+            np.testing.assert_allclose(labels[0, 0], expected)
+
+        # A 2x zoom about (4, 4) moves (3, 5) to (2, 6).
+        generator = {}
+        configure_augmentation({"augmentation": {"scales": [2]}}, generator)
+        zoom, = build_augmenters(None, generator["augmenter"])
+        image = np.zeros((1, 9, 9, 1), np.uint8)
+        image[0, 5, 3] = 255
+        images, labels = zoom(images=image, keypoints=np.array([[[3., 5.]]]))
+        self.assertEqual(images[0, 6, 2, 0], 255)
+        np.testing.assert_allclose(labels[0, 0], [2, 6])
+
     def test_shared_augmentation_matches_keras_and_seeded_preview(self):
+        from deepposekit.cli import augmentations
         from deepposekit.cli.training import read_training_config
 
         config = self.path / "shared.toml"
@@ -193,18 +220,24 @@ class ReviewTools(unittest.TestCase):
 [augmentation]
 engine = "imaug"
 flip_probability = 1.0
-rotations = [-12, 6]
-scales = [0.9, 1.1]
+rotations = [90]
 """)
-        expected = [
-            {"name": "FlipAxis", "axis": 1, "p": 1.0},
-            {"name": "Affine", "mode": "reflect", "rotate": [12, -6], "scale": [0.9, 1.1]},
-        ]
         parsed = read_training_config(config, for_weights=True)
-        self.assertEqual(parsed.generator_options["augmenter"], expected)
+        data_generator = DataGenerator(str(self.annotations))
+        transforms = build_augmenters(data_generator, parsed.generator_options["augmenter"])
+        training = TrainingGenerator(data_generator, augmenter=transforms, validation_split=0.5)
+        images, labels = training.augment(self.images[:1], self.points[:1])
+        # Horizontal flip followed by a counterclockwise quarter-turn transposes
+        # the image, and the flip swaps left/right landmark identities.
+        self.assertEqual(images[0, 3, 2, 0], 255)
+        np.testing.assert_allclose(labels[0], [[7, 8], [2, 3]])
         preview = ("imgaug", "preview", "--config", config, "--samples", 2, "--seed", 7)
         shared = self.path / "shared.png"
-        self.succeeds(*preview, "--output", shared)
+        with patch.object(augmentations, "_draw_panel", wraps=augmentations._draw_panel) as draw:
+            self.succeeds(*preview, "--output", shared)
+        _, panel, coordinates, *_ = draw.call_args.args
+        np.testing.assert_array_equal(panel, images[0])
+        np.testing.assert_allclose(coordinates, labels[0])
 
         legacy = """
 [generator]
@@ -213,11 +246,6 @@ augmenter = [
     {name = "Affine", mode = "reflect", rotate = [12.0, -6.0], scale = [0.9, 1.1]},
 ]
 """
-        config.write_text(data + legacy)
-        explicit = self.path / "explicit.png"
-        self.succeeds(*preview, "--output", explicit)
-        self.assertEqual(shared.read_bytes(), explicit.read_bytes())
-
         output = self.path / "disabled.png"
         config.write_text(data + legacy + '\n[augmentation]\nengine = "none"\n')
         self.assertNotIn("augmenter", read_training_config(config, for_weights=True).generator_options)
