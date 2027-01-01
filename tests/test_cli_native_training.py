@@ -81,6 +81,7 @@ class NativeTrainingTests(unittest.TestCase):
     def invoke(self, *args, error=None):
         with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
             status = main(["train", str(self.config), *map(str, args)])
+        self.stderr = err.getvalue()
         if error is not None:
             self.assertEqual(status, 1)
             self.assertIn(error, err.getvalue())
@@ -150,6 +151,11 @@ shuffle = true
         self.assertEqual(self.invoke(), str(self.output))
         run, = NativePose.load(self.output).runs
         self.assertEqual(run["training.toml"], SHARED)
+        self.assertEqual(self.stderr.count("Epoch "), 1)
+        metrics = run["history"][0]
+        self.assertIn(f"Epoch 1/1 - 1/1 - loss: {metrics['loss']:.6g}", self.stderr)
+        self.assertIn(f"val_loss: {metrics['val_loss']:.6g} - lr: 0.002", self.stderr)
+        self.assertNotIn("verbose", run["settings"])
         self.assertEqual(run["provenance"]["initialization_seed"], 17)
         settings = run["settings"]
         self.assertEqual(settings["learning_rate"], 0.002)
@@ -163,7 +169,14 @@ shuffle = true
         self.assertIn("val_loss", run["history"][0])
 
         checkpoint = self.root / "resumed.pt"
+        quiet = SHARED.replace(b"[training]", b"[training]\nverbose = 0")
+        self.config.write_bytes(quiet)
         self.invoke("--init-from", self.output, "--resume", "--output", checkpoint)
+        self.assertNotIn("Epoch ", self.stderr)
+        self.invoke("--init-from", self.output, "--resume", "--output", self.root / "loud.pt",
+                    "--verbose", "2")
+        self.assertIn("Epoch 2/2", self.stderr)
+        self.assertEqual(self.stderr.count("Epoch "), 1)
         resumed = NativePose.load(checkpoint)
         self.assertEqual([run["steps"] for run in resumed.runs], [1, 2])
         self.assertTrue(resumed.runs[-1]["resume"])
@@ -182,12 +195,13 @@ shuffle = true
         flat = b"""annotations = "labels.h5"
 steps_per_epoch = 1
 validation_split = 0
+verbose = 1
 [augmentation]
 engine = "native"
 rotations = [10]
 """
         self.config.write_bytes(flat)
-        subprocess.run(
+        process = subprocess.run(
             [sys.executable, "-c", """
 import sys
 sys.modules["keras"] = None
@@ -201,8 +215,11 @@ for path in (source, native):
     if status:
         sys.exit(status)
 """, str(self.config), str(initial), str(self.output), str(destination)],
-            check=True, stdout=subprocess.PIPE,
+            check=True, capture_output=True,
         )
+        self.assertEqual(process.stderr.count(b"Epoch 1/1"), 4)
+        self.assertNotIn(b"val_loss", process.stderr)
+        self.assertNotIn(b"Epoch ", process.stdout)
         run = NativePose.load(destination).runs[-1]
         self.assertEqual(run["training.toml"], flat)
         self.assertEqual(run["settings"]["augmentation"]["rotations"], (10,))
@@ -212,6 +229,7 @@ for path in (source, native):
         for before, after, message in (
             (b"StackedDenseNet", b"LEAP", "StackedDenseNet"),
             (b"Adam", b"SGD", "Adam"),
+            (b"[training]", b"[training]\nverbose = true", "verbose"),
             (b"mse", b"mae", "MSE"),
             (b"shuffle = false", b"shuffle = true", "[training].shuffle"),
             (b"axis = 1", b"axis = 0", "horizontal"),

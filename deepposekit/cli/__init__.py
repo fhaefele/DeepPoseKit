@@ -29,6 +29,16 @@ def _path(parser, name, *extensions, **options):
     return action
 
 
+def add_verbosity(parser):
+    parser.add_argument(
+        "--verbose", type=int, choices=(0, 1, 2),
+        help=(
+            "Override training progress on stderr. Use 0 for silent, "
+            "1 for batch updates or 2 for epoch summaries."
+        ),
+    )
+
+
 def _count(value):
     number = int(value)
     if number < 1:
@@ -516,6 +526,7 @@ def make_parser(
         "`--custom-generator-args` replaces the TOML arguments and forwards every remaining token."
     )
     runtime_options(train)
+    add_verbosity(train)
     _path(train, "--output", "keras", "pt", help="Override the TOML checkpoint path.")
     train.add_argument(
         "--resume", action="store_true",

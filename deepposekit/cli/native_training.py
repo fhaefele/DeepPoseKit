@@ -145,14 +145,6 @@ def _shared_options(config, directory, stored):
             "Native training reads batches synchronously. Keras worker and "
             "queue settings do not apply.", stacklevel=2,
         )
-    verbose = fit.pop("verbose", 0)
-    if verbose not in (0, 1, 2, "auto"):
-        raise ValueError("Invalid [training].verbose")
-    if verbose:
-        warnings.warn(
-            "Native training stores epoch metrics in the .pt checkpoint. "
-            "Keras verbose does not apply.", stacklevel=2,
-        )
     seed = fit.pop("random_seed", generator.get("random_seed", 1))
     if type(seed) is not int or not 0 <= seed < 2**32:
         raise ValueError("Invalid [training].random_seed")
@@ -244,6 +236,9 @@ def train(args):
         options["augmentation"] = transforms
     if args.precision != "default":
         options["acceleration"] = "none" if args.precision == "fp32" else args.precision
+    verbose = options.pop("verbose", "auto")
+    if getattr(args, "verbose", None) is not None:
+        verbose = args.verbose
     try:
         recipe = Recipe.from_dict(options)
     except TypeError as error:
@@ -274,6 +269,6 @@ def train(args):
         native_train(
             selected, source, output, device=args.device, resume=args.resume,
             overwrite=args.overwrite, pose=pose, options=(raw, recipe),
-            provenance=provenance,
+            provenance=provenance, verbose=verbose,
         )
     print(output)

@@ -889,6 +889,8 @@ def train(args):
         custom_generator=args.custom_generator,
         custom_generator_args=args.custom_generator_args,
     )
+    if getattr(args, "verbose", None) is not None:
+        config.fit_options["verbose"] = args.verbose
     selected = input_file(args.init_from) if args.init_from is not None else None
     protected = [config.source, *config.data.inputs, *_initial_weight_paths(config)]
     if selected is not None:
