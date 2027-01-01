@@ -7,7 +7,7 @@ import h5py
 import torch
 
 from deepposekit.models import StackedDenseNet
-from deepposekit.native.model import build_model, load_weights
+from deepposekit.native.model import _BatchNorm, build_model, fast_batch_norm, load_weights
 
 import keras
 
@@ -37,6 +37,60 @@ def _reference(pretrained):
         pretrained=pretrained,
         pretrained_weights=None,
     ).train_model
+
+
+class FastBatchNormTests(unittest.TestCase):
+    def test_scoped_to_network_and_restored_after_exception(self):
+        config = {"momentum": 0.9, "epsilon": 1e-3}
+        layer = _BatchNorm(3, config)
+        other = _BatchNorm(3, config)
+        network = torch.nn.Sequential(layer)
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            with fast_batch_norm(network):
+                with fast_batch_norm(network):
+                    self.assertFalse(other._fast)
+                    self.assertEqual(layer.state_dict().keys(), other.state_dict().keys())
+                self.assertTrue(layer._fast)
+                raise RuntimeError("interrupted")
+        self.assertFalse(layer._fast)
+
+    def test_outputs_gradients_and_population_statistics(self):
+        generator = torch.Generator().manual_seed(74)
+        config = {"momentum": 0.7, "epsilon": 1e-3}
+        reference = _BatchNorm(3, config)
+        with torch.no_grad():
+            reference.weight.copy_(torch.tensor([0.3, -1.5, 0.8]))
+            reference.bias.fill_(0.25)
+        layer = _BatchNorm(3, config)
+        layer.load_state_dict(reference.state_dict())
+        with fast_batch_norm(layer):
+            for dtype in (torch.float32, torch.bfloat16):
+                for shape in ((2, 3, 5, 4), (2, 3, 1, 1), (1, 3, 1, 1)):
+                    with self.subTest(dtype=dtype, shape=shape):
+                        x = torch.randn(shape, generator=generator).to(dtype)
+                        x[:, 0] = 1.25
+                        x = x.contiguous(memory_format=torch.channels_last).requires_grad_()
+                        source = x.detach().float().requires_grad_()
+                        expected = reference.train()(source)
+                        with torch.autocast("cpu", enabled=dtype == torch.bfloat16):
+                            output = layer.train()(x)
+                        torch.testing.assert_close(output, expected.to(dtype))
+                        torch.testing.assert_close(layer.state_dict(), reference.state_dict())
+
+                        grad = torch.randn(shape, generator=generator).to(dtype)
+                        actual = torch.autograd.grad(output, (x, layer.weight, layer.bias), grad)
+                        target = torch.autograd.grad(
+                            expected, (source, reference.weight, reference.bias), grad.float()
+                        )
+                        # The CPU kernel rounds some backward intermediates to bfloat16.
+                        tolerance = 0.02 if dtype == torch.bfloat16 else 2e-5
+                        torch.testing.assert_close(
+                            actual, (target[0].to(dtype), *target[1:]),
+                            atol=tolerance, rtol=tolerance,
+                        )
+                        torch.testing.assert_close(
+                            layer.eval()(x), reference.eval()(source).to(dtype)
+                        )
 
 
 class NativeModelTests(unittest.TestCase):

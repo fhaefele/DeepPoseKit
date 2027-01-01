@@ -1,8 +1,11 @@
 """Translate the Keras 3 StackedDenseNet graph into native PyTorch operations."""
 
+from contextlib import contextmanager
+
 import h5py
 import torch
 from torch import fx, nn
+from torch.nn import functional as F
 
 
 class _ImageNet(nn.Module):
@@ -26,8 +29,33 @@ class _BatchNorm(nn.Module):
         self.register_buffer("running_var", torch.ones(channels, dtype=torch.float32))
         self.momentum = config["momentum"]
         self.eps = config["epsilon"]
+        self._fast = False
 
     def forward(self, x):
+        if not self._fast:
+            return self._normalize(x)
+        if not self.training:
+            return F.batch_norm(
+                x, self.running_mean, self.running_var, self.weight, self.bias,
+                training=False, eps=self.eps,
+            )
+        count = x.numel() // x.shape[1]
+        if count <= 1:
+            # PyTorch's training kernel requires multiple values per channel.
+            return self._normalize(x.float()).to(x.dtype)
+
+        # PyTorch normalizes with population variance but updates its buffer
+        # with sample variance. Isolate that update before correcting it.
+        update = torch.zeros_like(self.running_var)
+        output = F.batch_norm(
+            x, self.running_mean, update, self.weight, self.bias,
+            training=True, momentum=1 - self.momentum, eps=self.eps,
+        )
+        with torch.no_grad():
+            self.running_var.mul_(self.momentum).add_(update, alpha=(count - 1) / count)
+        return output
+
+    def _normalize(self, x):
         if self.training:
             variance, mean = torch.var_mean(x, dim=(0, 2, 3), correction=0)
             with torch.no_grad():
@@ -37,6 +65,19 @@ class _BatchNorm(nn.Module):
             mean, variance = self.running_mean, self.running_var
         scale = torch.rsqrt(variance + self.eps) * self.weight
         return (x - mean[:, None, None]) * scale[:, None, None] + self.bias[:, None, None]
+
+
+@contextmanager
+def fast_batch_norm(network: nn.Module):
+    """Temporarily use PyTorch batch normalization kernels in this network."""
+    previous = [(layer, layer._fast) for layer in network.modules() if isinstance(layer, _BatchNorm)]
+    try:
+        for layer, _ in previous:
+            layer._fast = True
+        yield
+    finally:
+        for layer, enabled in previous:
+            layer._fast = enabled
 
 
 class _SubPixel(nn.Module):
