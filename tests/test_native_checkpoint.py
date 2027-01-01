@@ -325,7 +325,7 @@ scales = [0.8, 1.1]
     def test_failed_step_closes_the_suspended_hdf5_reader(self):
         failed = []
 
-        def interrupt(pose, batches, *args):
+        def interrupt(pose, batches, *args, **kwargs):
             next(batches)
             failed.append(batches)
             raise RuntimeError("interrupted")
@@ -334,6 +334,7 @@ scales = [0.8, 1.1]
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
                 train(self.source, self.recipe, self.root / "failed.pt")
         self.assertIsNone(failed[0].gi_frame)
+        self.assertFalse((self.root / "failed.pt").exists())
 
     def test_resume_rejects_relabeling_at_same_path(self):
         first = self.root / "first.pt"
