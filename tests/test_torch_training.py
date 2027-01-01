@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -97,8 +97,18 @@ class TrainingRuntimeTests(unittest.TestCase):
 
     @patch("keras.config.backend", return_value="tensorflow")
     def test_other_keras_backends_do_not_require_torch_parameters(self, _):
-        runtime = _training_runtime(object())
+        # The default CPU job runs without the optional TensorFlow distribution.
+        tf = Mock(__version__="2.21.0")
+        tf.config.experimental.tensor_float_32_execution_enabled.return_value = True
+        with (
+            patch.dict(sys.modules, tensorflow=tf),
+            patch("keras.ops.zeros", return_value=Mock(device="/GPU:0")),
+        ):
+            runtime = _training_runtime(object())
         self.assertEqual(runtime["keras_backend"], "tensorflow")
+        self.assertEqual(runtime["tensorflow"], "2.21.0")
+        self.assertEqual(runtime["device"], "/GPU:0")
+        self.assertIs(runtime["tf32"], True)
         self.assertNotIn("pytorch", runtime)
 
 
