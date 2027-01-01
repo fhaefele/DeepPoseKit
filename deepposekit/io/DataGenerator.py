@@ -21,22 +21,9 @@ import os
 import copy
 
 from deepposekit.io.BaseGenerator import BaseGenerator
+from deepposekit.utils.io import read_skeleton_names
 
 __all__ = ["DataGenerator"]
-
-
-def read_skeleton_names(file, count):
-    names = file.get("skeleton_names")
-    if not (
-        isinstance(names, h5py.Dataset)
-        and names.shape == (count,)
-        and h5py.check_string_dtype(names.dtype) is not None
-    ):
-        return None
-    values = names.asstr(encoding="utf-8", errors="replace")[:].tolist()
-    if all(value and "\ufffd" not in value for value in values) and len(set(values)) == count:
-        return values
-    return None
 
 
 class DataGenerator(BaseGenerator):

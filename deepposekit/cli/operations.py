@@ -8,21 +8,23 @@ from pathlib import Path
 import re
 from shutil import copyfileobj
 import sys
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryFile
 from unicodedata import normalize
 from uuid import uuid4
+from zipfile import BadZipFile
 
 import h5py
 import numpy as np
 
-from deepposekit.io import DataGenerator, VideoReader
-from deepposekit.models import load_model, load_legacy_weights
-from deepposekit.models._checkpoint import (
-    TRAINING_CONFIG_ENTRY,
-    TRAINING_SETTINGS_ENTRY,
-)
-from deepposekit.models.loading import read_checkpoint_metadata, read_training_file
+from deepposekit._video import OpenCVVideoReader as VideoReader
+from deepposekit.utils.io import atomic_output, read_skeleton_names
 from deepposekit.utils.keypoints import graph_to_edges, keypoint_errors
+
+
+def load_model(*args, **kwargs):
+    from deepposekit.models import load_model
+
+    return load_model(*args, **kwargs)
 
 
 def input_file(path):
@@ -61,18 +63,6 @@ def output_file(path, suffix, overwrite, *inputs):
     if not path.parent.is_dir():
         raise ValueError(f"Output needs an existing parent directory: {path}")
     return path
-
-
-@contextmanager
-def atomic_output(path, overwrite):
-    """Publish a complete artifact on the same filesystem."""
-    with TemporaryDirectory(dir=path.parent, prefix=".deepposekit-") as directory:
-        temporary = Path(directory) / path.name
-        yield temporary
-        if overwrite:
-            os.replace(temporary, path)
-        else:
-            os.link(temporary, path)
 
 
 def annotation_arrays(file, dataset, *, allow_empty=False):
@@ -398,32 +388,85 @@ def _prediction_jobs(args, module, streams):
     return jobs
 
 
-def predict_batch(model, frames, number, batch_size):
-    shape = tuple(model.predict_model.input_shape[1:])
-    if (
-        not isinstance(frames, np.ndarray)
-        or frames.ndim != 4
-        or not 1 <= len(frames) <= batch_size
-        or frames.shape[1:] != shape
-        or frames.dtype.kind not in "uif"
+def _check_annotations(file, dataset, stored, label):
+    skeleton = file["skeleton"]
+    if file[dataset].shape[1:] != tuple(stored["image_shape"]):
+        raise ValueError(f"{label} image shape does not match the checkpoint")
+    if len(skeleton) != stored["keypoints_shape"][0]:
+        raise ValueError(f"Checkpoint and {label.lower()} have different keypoint counts")
+    for name, actual in (
+        ("skeleton", skeleton[:].tolist()),
+        ("skeleton_names", read_skeleton_names(file, len(skeleton))),
     ):
-        actual = getattr(frames, "shape", None)
+        if name in stored and stored[name] != actual:
+            raise ValueError(f"{label} {name} does not match the checkpoint")
+
+
+def _native_checkpoint(path, device="cpu"):
+    from deepposekit.native import NativePose
+
+    try:
+        return NativePose.load(path, device=device)
+    except (BadZipFile, KeyError) as error:
         raise ValueError(
-            f"Batch {number} has invalid images {actual}. Expected up to {batch_size} frames of shape {shape}."
+            f"Expected a DeepPoseKit StackedDenseNet .keras or .pt checkpoint: {path}"
+        ) from error
+
+
+def batch_predictor(path, args, *, annotations=None, label="Annotations"):
+    """Load once per command, optionally matching a validated annotation file."""
+    batch_size = args.batch_size
+    if args.backend == "torch":
+        model = _native_checkpoint(path, args.device)
+        shape = model.image_shape
+
+        def predict(frames):
+            return model.predict(np.ascontiguousarray(frames)).cpu().numpy()
+
+    else:
+        model = load_model(path, compile=False)
+        shape = tuple(model.predict_model.input_shape[1:])
+        predict = model.predict_on_batch
+        if args.compile:
+            from deepposekit.models.inference import compile_prediction
+
+            predict = compile_prediction(model, batch_size)
+
+    if annotations is not None:
+        stored = (
+            model.generator_config()
+            if args.backend == "torch"
+            else model._checkpoint_metadata["train_generator_config"]["config"]
         )
-    return np.asarray(model.predict_on_batch(frames), dtype=np.float32)
+        _check_annotations(annotations, args.dataset, stored, label)
+
+    def predict_batch(frames, number):
+        if (
+            not isinstance(frames, np.ndarray)
+            or frames.ndim != 4
+            or not 1 <= len(frames) <= batch_size
+            or frames.shape[1:] != shape
+            or frames.dtype.kind not in "uif"
+        ):
+            actual = getattr(frames, "shape", None)
+            raise ValueError(
+                f"Batch {number} has invalid images {actual}. Expected up to {batch_size} frames of shape {shape}."
+            )
+        return np.asarray(predict(frames), dtype=np.float32)
+
+    return predict_batch
 
 
-def _predict_recording(args, source, output, opener, model):
+def _predict_recording(args, source, output, opener, predict_batch):
     count = 0
     result_shape = None
     with TemporaryFile(dir=output.parent) as spool:
         with prediction_reader(args, source, opener) as batches:
             input_file(source)
-            if model is None:
-                model = load_model(args.checkpoint, compile=False)
+            if predict_batch is None:
+                predict_batch = batch_predictor(args.checkpoint, args)
             for number, frames in enumerate(batches, 1):
-                predicted = predict_batch(model, frames, number, args.batch_size)
+                predicted = predict_batch(frames, number)
                 if (
                     predicted.ndim != 3
                     or predicted.shape[0] != len(frames)
@@ -453,18 +496,20 @@ def _predict_recording(args, source, output, opener, model):
                 )
                 spool.seek(0)
                 copyfileobj(spool, result)
-    return model
+    return predict_batch
 
 
 def predict(args):
-    model = None
+    predict_batch = None
     with custom_reader_module(args.custom_reader) as module:
         streams = _prediction_streams(module, args.custom_reader_args or [])
         for source, output, name, opener in _prediction_jobs(args, module, streams):
             if args.output_dir is not None:
                 output.parent.mkdir(parents=True, exist_ok=True)
             try:
-                model = _predict_recording(args, source, output, opener, model)
+                predict_batch = _predict_recording(
+                    args, source, output, opener, predict_batch
+                )
             except Exception as error:
                 if args.output_dir is None:
                     raise
@@ -474,6 +519,8 @@ def predict(args):
 
 
 def convert(args):
+    from deepposekit.models import load_legacy_weights
+
     source = input_file(args.input)
     if not h5py.is_hdf5(source):
         raise ValueError("Expected a legacy HDF5 checkpoint or weights file")
@@ -495,13 +542,42 @@ def convert(args):
     print(output)
 
 
+def _native_training_file(pose, path, config):
+    entry = "training.toml" if config else "training-run.json"
+    if not pose.runs:
+        # A converted checkpoint retains the original Keras training records.
+        if entry not in pose.source_files:
+            raise ValueError(f"{path} has no embedded {entry}")
+        return pose.source_files[entry]
+    latest = pose.runs[-1]
+    if config:
+        return latest[entry]
+    settings = {
+        key: value for key, value in latest.items()
+        if key not in {"training.toml", "continuation"}
+    }
+    return (json.dumps(settings, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
 def inspect_input(args):
     path = input_file(args.input)
+    native = None
+    if path.suffix == ".pt" or (args.backend == "torch" and path.suffix == ".keras"):
+        native = _native_checkpoint(path)
     if args.training_config or args.training_settings:
-        entry = (
-            TRAINING_CONFIG_ENTRY if args.training_config else TRAINING_SETTINGS_ENTRY
-        )
-        contents = read_training_file(path, entry)
+        if native is not None:
+            contents = _native_training_file(native, path, args.training_config)
+        else:
+            from deepposekit.models._checkpoint import (
+                TRAINING_CONFIG_ENTRY,
+                TRAINING_SETTINGS_ENTRY,
+            )
+            from deepposekit.models.loading import read_training_file
+
+            entry = (
+                TRAINING_CONFIG_ENTRY if args.training_config else TRAINING_SETTINGS_ENTRY
+            )
+            contents = read_training_file(path, entry)
         if hasattr(sys.stdout, "buffer"):
             sys.stdout.buffer.write(contents)
         else:
@@ -515,7 +591,12 @@ def inspect_input(args):
     if kind == "annotations":
         result = annotation_summary(path, args.dataset)
     else:
-        metadata = read_checkpoint_metadata(path)["pose_model_config"]
+        if native is not None:
+            metadata = native.metadata["pose_model_config"]
+        else:
+            from deepposekit.models.loading import read_checkpoint_metadata
+
+            metadata = read_checkpoint_metadata(path)["pose_model_config"]
         result = {
             "kind": kind,
             "model": metadata["class_name"],
@@ -532,44 +613,36 @@ def inspect_input(args):
     print(json.dumps(result, indent=2, allow_nan=False))
 
 
-def check_checkpoint_skeleton(model, data, *, label="Annotations"):
-    stored = model._checkpoint_metadata["train_generator_config"]["config"]
-    for name, actual in (
-        ("skeleton", np.column_stack((data.graph, data.swap_index)).tolist()),
-        ("skeleton_names", data.skeleton_names),
-    ):
-        if name in stored and stored[name] != actual:
-            raise ValueError(f"{label} {name} does not match the checkpoint")
-
-
 def evaluate(args):
     if args.output is not None:
         output_file(
             args.output, ".json", args.overwrite, args.checkpoint, args.annotations
         )
-    annotation_summary(args.annotations, args.dataset)
-    data = DataGenerator(str(args.annotations), dataset=args.dataset)
-    model = load_model(args.checkpoint, compile=False)
-    check_checkpoint_skeleton(model, data, label="Holdout")
     errors = []
-    for start in range(0, len(data), args.batch_size):
-        indices = range(start, min(start + args.batch_size, len(data)))
-        predicted = predict_batch(
-            model, data.get_images(indices), len(errors) + 1, args.batch_size
-        )[..., :2]
-        actual = data.get_keypoints(indices)
-        if actual.shape != predicted.shape:
-            raise ValueError("Checkpoint and holdout have different keypoint counts")
-        if not np.isfinite(predicted).all():
-            raise ValueError("Model returned non-finite keypoint coordinates")
-        valid = np.all(np.isfinite(actual) & (actual >= 0), axis=-1)
-        errors.append(np.where(valid, keypoint_errors(actual, predicted)[1], np.nan))
+    with h5py.File(input_file(args.annotations), "r") as file:
+        images, points, labeled, _ = annotation_arrays(file, args.dataset)
+        rows = np.flatnonzero(labeled[:].all(axis=1))
+        if not len(rows):
+            raise ValueError("The number of annotated images is zero")
+        predict_batch = batch_predictor(
+            args.checkpoint, args, annotations=file, label="Holdout"
+        )
+        for start in range(0, len(rows), args.batch_size):
+            indices = rows[start : start + args.batch_size]
+            predicted = predict_batch(images[indices], len(errors) + 1)[..., :2]
+            actual = points[indices]
+            if actual.shape != predicted.shape:
+                raise ValueError("Checkpoint and holdout have different keypoint counts")
+            if not np.isfinite(predicted).all():
+                raise ValueError("Model returned non-finite keypoint coordinates")
+            valid = np.all(np.isfinite(actual) & (actual >= 0), axis=-1)
+            errors.append(np.where(valid, keypoint_errors(actual, predicted)[1], np.nan))
     errors = np.concatenate(errors)
     valid = errors[np.isfinite(errors)]
     if not valid.size:
         raise ValueError("No valid labeled keypoints to evaluate")
     result = {
-        "frames": len(data),
+        "frames": len(rows),
         "mean_error_px": float(np.mean(valid)),
         "median_error_px": float(np.median(valid)),
         "per_keypoint_mean_px": [
@@ -589,41 +662,73 @@ def evaluate(args):
 
 
 def doctor(args):
-    from importlib.metadata import PackageNotFoundError, version
-
-    import keras
-    import tensorflow as tf
-
-    from _deepposekit_gpu import bundled_cuda_installed
     from deepposekit import __version__
 
-    try:
-        cuda_runtime = version("nvidia-cuda-runtime-cu12")
-    except PackageNotFoundError:
-        cuda_runtime = None
-    devices = tf.config.list_physical_devices()
-    print(
-        json.dumps(
-            {
-                "command": args.command_name,
-                "version": args.command_version,
-                "deepposekit": __version__,
-                "python": sys.version.split()[0],
-                "tensorflow": tf.__version__,
-                "keras": keras.__version__,
-                "cuda_wheels_installed": bundled_cuda_installed(),
-                "cuda_runtime": cuda_runtime,
-                "gpu_available": any(device.device_type == "GPU" for device in devices),
-                "devices": [device.name for device in devices],
-            },
-            indent=2,
+    report = {
+        "command": args.command_name,
+        "version": args.command_version,
+        "deepposekit": __version__,
+        "python": sys.version.split()[0],
+        "backend": args.backend,
+        "precision": args.precision,
+        "device": args.device,
+        "pytorch": None,
+        "tensorflow": None,
+        "keras": None,
+        "keras_backend": None,
+        "keras_device": None,
+        "devices": ["CPU"],
+    }
+    if args.backend != "torch":
+        import keras
+
+        device = str(keras.ops.zeros(()).device)
+        report.update(
+            keras=keras.__version__,
+            keras_backend=keras.config.backend(),
+            keras_device=device,
+            device=device,
         )
-    )
+    if args.backend == "keras-tensorflow":
+        import tensorflow as tf
+
+        from _deepposekit_gpu import bundled_cuda_installed
+
+        build = tf.sysconfig.get_build_info()
+        gpus = tf.config.list_physical_devices("GPU")
+        report["devices"].extend(gpu.name for gpu in gpus)
+        report.update(
+            tensorflow=tf.__version__,
+            cuda_wheels_installed=bundled_cuda_installed(),
+            cuda_build=bool(build.get("is_cuda_build")),
+            cuda_runtime=build.get("cuda_version"),
+            gpu_available=bool(gpus),
+        )
+    else:
+        import torch
+
+        # NVML may enumerate cards that the CUDA runtime cannot initialize.
+        if torch.cuda.is_available():
+            report["devices"].extend(
+                torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())
+            )
+        if args.backend == "keras-torch" and torch.backends.mps.is_available():
+            report["devices"].append("MPS")
+        report.update(
+            pytorch=torch.__version__,
+            cuda_wheels_installed=torch.version.cuda is not None,
+            cuda_runtime=torch.version.cuda,
+            gpu_available=len(report["devices"]) > 1,
+        )
+    print(json.dumps(report, indent=2))
 
 
 def run(args):
     if args.command == "train":
-        from deepposekit.cli.training import train
+        if args.backend == "torch":
+            from deepposekit.cli.native_training import train
+        else:
+            from deepposekit.cli.training import train
 
         train(args)
     elif args.command == "doctor":

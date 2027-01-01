@@ -8,17 +8,18 @@ on:
 permissions:
   contents: read
 
+env:
+  CUDA_VISIBLE_DEVICES: "-1"
+  MPLBACKEND: Agg
+  OMP_NUM_THREADS: "1"
+  TF_ENABLE_ONEDNN_OPTS: "0"
+  TF_NUM_INTEROP_THREADS: "1"
+  TF_NUM_INTRAOP_THREADS: "1"
+
 jobs:
   stackeddensenet:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    env:
-      CUDA_VISIBLE_DEVICES: "-1"
-      MPLBACKEND: Agg
-      OMP_NUM_THREADS: "1"
-      TF_ENABLE_ONEDNN_OPTS: "0"
-      TF_NUM_INTEROP_THREADS: "1"
-      TF_NUM_INTRAOP_THREADS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,3 +73,26 @@ jobs:
           sudo --preserve-env="$variables" unshare --net \
             --setgid "$(id -g)" --setuid "$(id -u)" -- \
             "$(command -v uv)" run --locked --offline python -X faulthandler -m unittest discover -s tests -v
+
+  tensorflow:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.12.23"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install system libraries for OpenCV
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libglib2.0-0t64
+      - name: Sync the locked TensorFlow environment
+        run: uv sync --locked --python 3.12 --extra tensorflow
+      - name: Verify TensorFlow selection, training and checkpoint portability
+        run: |
+          uv run --locked --offline --extra tensorflow deepposekit doctor --backend keras-tensorflow
+          uv run --locked --offline --extra tensorflow python -m unittest discover -s tests -p test_backend_tensorflow.py -v

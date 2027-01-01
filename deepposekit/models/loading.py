@@ -16,14 +16,13 @@
 import inspect
 import json
 from importlib import import_module
-from math import isfinite
-from numbers import Integral
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
 import h5py
 import keras
 
+from deepposekit._geometry import checkpoint_geometry, geometry as _geometry
 from deepposekit.io import TrainingGenerator
 from deepposekit.models._checkpoint import (
     METADATA_ENTRY,
@@ -40,6 +39,7 @@ from deepposekit.models.layers.convolutional import (
 )
 from deepposekit.models.layers.deeplabcut import ImageNetPreprocess
 from deepposekit.models.layers.util import ImageNormalization
+from deepposekit.models.LEAP import BicubicUpSampling2D
 
 _MODELS = {"LEAP", "StackedDenseNet", "StackedHourglass", "DeepLabCut"}
 _CUSTOM_LAYERS = {
@@ -52,15 +52,6 @@ _CUSTOM_LAYERS = {
         ImageNetPreprocess,
     )
 }
-_MODEL_GEOMETRY = (
-    "image_shape",
-    "output_shape",
-    "keypoints_shape",
-    "n_output_channels",
-    "downsample_factor",
-    "output_sigma",
-)
-_SHAPE_FIELDS = {"image_shape", "output_shape", "keypoints_shape"}
 
 
 def _read_metadata(values):
@@ -178,46 +169,23 @@ def _load_modern(path, custom_objects, compile_model, training_files):
     return model, metadata
 
 
-def _geometry(config):
-    try:
-        geometry = {
-            key: tuple(config[key]) if key in _SHAPE_FIELDS else config[key]
-            for key in _MODEL_GEOMETRY
-        }
-        image = geometry["image_shape"]
-        output = geometry["output_shape"]
-        keypoints = geometry["keypoints_shape"]
-        channels = geometry["n_output_channels"]
-        downsample = geometry["downsample_factor"]
-        sigma = geometry["output_sigma"]
-        if (
-            len(image) != 3
-            or len(output) != 2
-            or len(keypoints) != 2
-            or not all(
-                isinstance(size, Integral) and not isinstance(size, bool) and size > 0
-                for size in (*image, *output, *keypoints, channels)
-            )
-            or keypoints[1] != 2
-            or keypoints[0] > channels
-            or not isinstance(downsample, Integral)
-            or isinstance(downsample, bool)
-            or downsample < 0
-            or isinstance(sigma, bool)
-            or not isfinite(sigma)
-            or sigma <= 0
-        ):
-            raise ValueError("invalid inference dimensions or decoder settings")
-    except (TypeError, KeyError, ValueError) as error:
-        raise ValueError(
-            "Missing or invalid DeepPoseKit model geometry in checkpoint"
-        ) from error
-    if tuple(size >> downsample for size in image[:2]) != output:
-        raise ValueError(
-            f"DeepPoseKit downsample_factor {downsample} is inconsistent with "
-            f"image shape {image[:2]} and heatmap shape {output}"
-        )
-    return geometry
+def _restore_leap_upsampling(model):
+    """Replace stock bicubic layers in TensorFlow-era HDF5 and Keras graphs."""
+    replacements = {
+        layer.name: BicubicUpSampling2D.from_config(layer.get_config())
+        for layer in model.layers
+        if type(layer) is UpSampling2D and layer.interpolation == "bicubic"
+    }
+    if not replacements:
+        return model
+    # Reuse every weighted layer. Keras clones the compile configuration
+    # but initializes a new optimizer, so restore its slots and step count.
+    restored = keras.models.clone_model(
+        model, clone_function=lambda layer: replacements.get(layer.name, layer)
+    )
+    if model.compiled and model.optimizer is not None and model.optimizer.built:
+        restored.optimizer.set_weights(model.optimizer.variables)
+    return restored
 
 
 def _restore_model(train_model, metadata, generator, augmenter):
@@ -226,15 +194,9 @@ def _restore_model(train_model, metadata, generator, augmenter):
     name = pose["class_name"]
     if name not in _MODELS:
         raise ValueError(f"Unsupported DeepPoseKit model type {name!r}")
-    if not isinstance(config.get("subpixel"), bool):
-        raise ValueError(
-            "DeepPoseKit pose_model_config requires a boolean subpixel setting"
-        )
+    geometry = checkpoint_geometry(metadata)
     model_type = getattr(import_module(f"deepposekit.models.{name}"), name)
-    geometry = _geometry(config)
     saved_generator = metadata["train_generator_config"]["config"]
-    if _geometry(saved_generator) != geometry:
-        raise ValueError("DeepPoseKit pose and training-generator metadata disagree")
     if tuple(train_model.inputs[0].shape[1:]) != geometry["image_shape"] or tuple(
         train_model.outputs[-1].shape[1:]
     ) != (*geometry["output_shape"], geometry["n_output_channels"]):
@@ -305,6 +267,12 @@ def load_model(path, generator=None, augmenter=None, custom_objects=None, compil
         train_model, metadata = _load_modern(path, objects, compile, training_files)
     else:
         raise ValueError(f"Unsupported DeepPoseKit checkpoint format at {path}")
+    if (
+        keras.config.backend() == "torch"
+        and metadata["pose_model_config"]["class_name"] == "LEAP"
+    ):
+        with keras.saving.custom_object_scope(objects):
+            train_model = _restore_leap_upsampling(train_model)
     model = _restore_model(train_model, metadata, generator, augmenter)
     model._training_files = training_files
     return model

@@ -15,7 +15,11 @@
 
 """Tools for animal pose estimation."""
 
+import os
 from importlib import import_module
+
+_KERAS_BACKEND_DEFAULTED = "KERAS_BACKEND" not in os.environ
+os.environ.setdefault("KERAS_BACKEND", "torch")
 
 __version__ = "0.6.0"
 

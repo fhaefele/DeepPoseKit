@@ -3,11 +3,14 @@
 from contextlib import ExitStack, redirect_stdout
 from dataclasses import dataclass
 from hashlib import sha256
+from importlib.metadata import distributions
+from importlib.util import find_spec
 from inspect import Parameter, signature
 from math import isfinite
 import json
 import os
 from pathlib import Path
+import re
 from stat import S_ISDIR
 import sys
 import tomllib
@@ -19,7 +22,8 @@ import keras
 import numpy as np
 
 from deepposekit import callbacks
-from deepposekit.cli.augmentations import build_augmenters
+from deepposekit._runtime import torch_runtime
+from deepposekit.cli.augmentations import build_augmenters, configure_augmentation
 from deepposekit.cli.components import (
     builtin_class,
     config_path,
@@ -103,15 +107,40 @@ def _integer(value, minimum, option):
         raise ValueError(f"{option} must be an integer >= {minimum}")
 
 
+def _validate_torch_training(compile_options, fit_options):
+    steps = compile_options.get("steps_per_execution", 1)
+    if type(steps) is not int or steps != 1:
+        raise ValueError(
+            "The Keras PyTorch backend requires [compile].steps_per_execution = 1. "
+            "Set it to 1 or omit the option."
+        )
+    for name, options in named_list(
+        fit_options.get("callbacks", []), "[training].callbacks"
+    ):
+        if name == "TensorBoard":
+            if find_spec("tensorflow") is None:
+                raise ValueError(
+                    "The Keras TensorBoard callback requires TensorFlow. "
+                    "Remove it from [training].callbacks or use CSVLogger instead."
+                )
+            if options.get("profile_batch"):
+                raise ValueError(
+                    "TensorBoard profiling is unavailable with the PyTorch backend. "
+                    "Set profile_batch = 0 or omit the option."
+                )
+
+
 def read_training_config(
-    path, *, for_weights=False, custom_generator=None, custom_generator_args=None
+    path, *, for_weights=False, custom_generator=None, custom_generator_args=None,
+    toml=None, augmentation_engine=None, output_override=None,
 ):
     path = input_file(path).resolve()
-    toml = path.read_bytes()
+    if toml is None:
+        toml = path.read_bytes()
     source = tomllib.loads(toml.decode("utf-8"))
     _validate_keys(
         source,
-        {"data", "generator", "model", "compile", "training", "output"},
+        {"data", "generator", "model", "compile", "training", "output", "runtime", "augmentation"},
         "config",
     )
     data = read_data_source(
@@ -123,6 +152,7 @@ def read_training_config(
     generator = _section(
         source, "generator", _parameters(TrainingGenerator, "generator")
     )
+    configure_augmentation(source, generator, augmentation_engine)
     model = source.get("model", {})
     name = model.get("name", "StackedDenseNet") if isinstance(model, dict) else None
     if not isinstance(name, str) or name not in MODELS:
@@ -156,14 +186,17 @@ def read_training_config(
         keras.Model.fit, *_KERAS_FIT_CONTEXT
     )
     fit_options = _section(source, "training", fit_keys | {"random_seed"})
+    if "DPK_BENCHMARK_CONFIG_SHA256" in os.environ:
+        # Native training shuffles samples only, never the batches a second time.
+        fit_options.setdefault("shuffle", False)
     random_seed = fit_options.pop("random_seed", None)
     if random_seed is not None:
         _integer(random_seed, 0, "[training].random_seed")
         if random_seed >= 2**32:
             raise ValueError("[training].random_seed must be < 2**32")
     output_section = _section(source, "output", {"checkpoint"})
-    output = None
-    if not for_weights or "checkpoint" in output_section:
+    output = output_override
+    if output is None and (not for_weights or "checkpoint" in output_section):
         output = config_path(
             output_section.get("checkpoint"), path.parent, "[output].checkpoint"
         )
@@ -188,6 +221,8 @@ def read_training_config(
         and type(fit_options["use_multiprocessing"]) is not bool
     ):
         raise ValueError("[training].use_multiprocessing must be a boolean")
+    if not for_weights and keras.config.backend() == "torch":
+        _validate_torch_training(compile_options, fit_options)
     return TrainingConfig(
         path,
         toml,
@@ -209,6 +244,9 @@ def _training_generator(config, data, stored=None):
         allowed = _parameters(TrainingGenerator, "generator", "augmenter")
         options.update({key: stored[key] for key in allowed & stored.keys()})
     options.update(config.generator_options)
+    if "DPK_BENCHMARK_CONFIG_SHA256" in os.environ and options.get("random_seed") is None:
+        # Match the native adapter when neither recipe nor initial weights set a split seed.
+        options["random_seed"] = config.random_seed if config.random_seed is not None else 1
     if "augmenter" in options:
         options["augmenter"] = build_augmenters(data, options["augmenter"]) or None
     if "downsample_factor" in options:
@@ -311,8 +349,9 @@ class _TrainingCheckpoint(callbacks.ModelCheckpoint):
 class _TrainingBackup(keras.callbacks.BackupAndRestore):
     """Clean up the backup generation written by this training run."""
 
-    def __init__(self, **options):
+    def __init__(self, *, run_ids, **options):
         super().__init__(**options)
+        self._run_ids = run_ids
         self._written = set()
 
     @property
@@ -350,11 +389,11 @@ class _TrainingBackup(keras.callbacks.BackupAndRestore):
                 )
         self._written = owned
 
-    def recover_completed(self, run_id):
-        if run_id is None or not self._completed_path.is_file():
+    def recover_completed(self):
+        if self._run_ids is None or not self._completed_path.is_file():
             return False
         with h5py.File(self._completed_path, "r") as weights:
-            if weights.attrs.get("deepposekit_training_run") != run_id:
+            if weights.attrs.get("deepposekit_training_run") not in self._run_ids:
                 raise ValueError(
                     "The completed backup belongs to different inputs or training options. "
                     "Restore the original inputs or use a new backup directory."
@@ -372,6 +411,23 @@ class _TrainingBackup(keras.callbacks.BackupAndRestore):
         with h5py.File(self._completed_path) as weights:
             return weights.attrs.get("deepposekit_training_settings")
 
+    def _load_model(self):
+        # Keras calls this again after restoring the previous generation.
+        # Let corrupt HDF5 raise OSError for fallback, but never mix runs.
+        if self._run_ids is not None:
+            if Path(self._weights_path).is_file():
+                with h5py.File(self._weights_path, "r") as weights:
+                    saved = weights.attrs.get("deepposekit_training_run")
+                legacy = saved is None and len(self._run_ids) > 1
+                if not legacy and saved not in self._run_ids:
+                    raise ValueError(
+                        "The interrupted backup belongs to different inputs or training "
+                        "options. Restore the original settings or use a new backup directory."
+                    )
+            elif Path(self._training_metadata_path).exists():
+                raise OSError("Backup metadata exists without model weights")
+        super()._load_model()
+
     def _save_model(self):
         written = [current for current, _ in self._generations]
         if self.double_checkpoint:
@@ -379,6 +435,9 @@ class _TrainingBackup(keras.callbacks.BackupAndRestore):
                 previous for current, previous in self._generations if current.exists()
             )
         super()._save_model()
+        if self._run_ids is not None:
+            with h5py.File(self._weights_path, "r+") as weights:
+                weights.attrs["deepposekit_training_run"] = self._run_ids[0]
         self._written.update(written)
 
     def on_train_end(self, logs=None):
@@ -424,7 +483,7 @@ def _callback_type(name):
     return builtin_class(namespace, name, keras.callbacks.Callback)
 
 
-def _callback_list(config, selected, overwrite, resources, *, run_id=None, record=None):
+def _callback_list(config, selected, overwrite, resources, *, run_ids=None, record=None):
     protected = {
         path.resolve()
         for path in (
@@ -482,7 +541,7 @@ def _callback_list(config, selected, overwrite, resources, *, run_id=None, recor
     for index, (name, _, options) in enumerate(specs):
         if name != "BackupAndRestore":
             continue
-        callback = _TrainingBackup(**options)
+        callback = _TrainingBackup(run_ids=run_ids, **options)
         for path in callback.files:
             _check_callback_path(path, protected)
             if path.is_symlink() or path.exists() and not path.is_file():
@@ -491,7 +550,7 @@ def _callback_list(config, selected, overwrite, resources, *, run_id=None, recor
 
     # A publication retry must leave metrics and other training outputs intact.
     recovered = [
-        backup for backup in backups.values() if backup.recover_completed(run_id)
+        backup for backup in backups.values() if backup.recover_completed()
     ]
     if recovered:
         return [], recovered
@@ -576,6 +635,63 @@ def _learning_rate(network):
     return float(keras.ops.convert_to_numpy(network.optimizer.learning_rate))
 
 
+def _imgaug_runtime():
+    """Both imgaug and imaug install the same import package."""
+    runtime = {"distribution": None, "version": getattr(imgaug, "__version__", None)}
+    if not getattr(imgaug, "__file__", None):
+        return runtime
+    try:
+        module = Path(imgaug.__file__).resolve()
+        owners = [
+            (name, dist)
+            for name in ("imgaug", "imaug")
+            for dist in distributions(name=name)
+            if any(
+                str(file) == "imgaug/__init__.py"
+                and Path(dist.locate_file(file)).resolve() == module
+                for file in dist.files or ()
+            )
+        ]
+        if len(owners) != 1:
+            return runtime
+        name, dist = owners[0]
+        runtime.update(distribution=name, version=dist.version or runtime["version"])
+        # PEP 610 URLs and requested revisions can contain credentials or paths.
+        source = json.loads(dist.read_text("direct_url.json") or "{}")
+        vcs = source.get("vcs_info") if isinstance(source, dict) else None
+        if isinstance(vcs, dict):
+            commit = vcs.get("commit_id")
+            if isinstance(commit, str) and re.fullmatch(
+                r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", commit
+            ):
+                runtime["commit_id"] = commit
+    except (OSError, ValueError, TypeError):
+        # Missing or malformed optional installation records must not stop training.
+        pass
+    return runtime
+
+
+def _training_runtime(network):
+    backend = keras.config.backend()
+    runtime = {
+        "keras": keras.__version__,
+        "keras_backend": backend,
+        "imgaug": _imgaug_runtime(),
+    }
+    if backend == "torch":
+        runtime.update(torch_runtime(next(network.parameters()).device))
+    else:
+        import tensorflow as tf
+
+        runtime.update(
+            python=sys.version.split()[0],
+            tensorflow=tf.__version__,
+            tf32=tf.config.experimental.tensor_float_32_execution_enabled(),
+            device=str(keras.ops.zeros(()).device),
+        )
+    return runtime
+
+
 class _TrainingRecord(keras.callbacks.Callback):
     """Record resolved settings and epoch-end rates for full checkpoints."""
 
@@ -600,6 +716,7 @@ class _TrainingRecord(keras.callbacks.Callback):
             }
         self.settings = {
             "schema_version": 1,
+            "runtime": _training_runtime(model.train_model),
             "config_path": str(config.source),
             "working_directory": str(config.working_directory),
             "data": {
@@ -626,7 +743,12 @@ class _TrainingRecord(keras.callbacks.Callback):
 
     def attach(self, model, *, epoch=None, batch=None):
         rate = _learning_rate(model.train_model)
-        checkpoint = {"learning_rate": rate}
+        checkpoint = {
+            "learning_rate": rate,
+            "optimizer_iterations": int(
+                keras.ops.convert_to_numpy(model.train_model.optimizer.iterations)
+            ),
+        }
         snapshot = self.settings | {"checkpoint": checkpoint}
         if epoch is not None:
             checkpoint["epoch"] = epoch + 1
@@ -733,7 +855,7 @@ def _directory_inputs(source, output):
             yield _input_fingerprint(path.relative_to(source), details)
 
 
-def _training_run_id(config, selected, output):
+def _training_run_ids(config, selected, output, runtime, *, allow_legacy):
     digest = sha256(config.toml)
     inputs = [config.source, *config.data.inputs]
     if config.data.custom_generator is not None:
@@ -749,15 +871,26 @@ def _training_run_id(config, selected, output):
     if config.data.path.is_dir():
         for fingerprint in _directory_inputs(config.data.path, output.resolve()):
             digest.update(json.dumps(fingerprint).encode())
-    return digest.hexdigest()
+    legacy = digest.hexdigest()
+    # CLI overrides can change the run without modifying its TOML.
+    options = {key: runtime.get(key) for key in ("keras_backend", "device", "tf32")}
+    options["augmenter"] = config.generator_options.get("augmenter", [])
+    digest.update(json.dumps(options, sort_keys=True).encode())
+    current = digest.hexdigest()
+    return (current, legacy) if allow_legacy else (current,)
 
 
 def train(args):
     config = read_training_config(
         args.config,
+        toml=getattr(args, "config_toml", None),
+        augmentation_engine=getattr(args, "augmentation_engine", None),
+        output_override=getattr(args, "output", None),
         custom_generator=args.custom_generator,
         custom_generator_args=args.custom_generator_args,
     )
+    if getattr(args, "verbose", None) is not None:
+        config.fit_options["verbose"] = args.verbose
     selected = input_file(args.init_from) if args.init_from is not None else None
     protected = [config.source, *config.data.inputs, *_initial_weight_paths(config)]
     if selected is not None:
@@ -796,19 +929,27 @@ def train(args):
         record = _TrainingRecord(config, model, selected, steps)
         fit = dict(config.fit_options)
         recovered = []
-        run_id = None
+        run_ids = None
         if "callbacks" in fit:
             if any(
                 name == "BackupAndRestore"
                 for name, _ in named_list(fit["callbacks"], "[training].callbacks")
             ):
-                run_id = _training_run_id(config, selected, output)
+                run_ids = _training_run_ids(
+                    config, selected, output, record.settings["runtime"],
+                    allow_legacy=(
+                        getattr(args, "device", "auto") == "auto"
+                        and getattr(args, "precision", "default") == "default"
+                        and getattr(args, "augmentation_engine", None) is None
+                        and keras.config.backend() == "torch"
+                    ),
+                )
             fit["callbacks"], recovered = _callback_list(
                 config,
                 selected,
                 args.overwrite,
                 resources,
-                run_id=run_id,
+                run_ids=run_ids,
                 record=record,
             )
         backups = recovered or [
@@ -835,7 +976,7 @@ def train(args):
             for backup in backups:
                 backup.store_completed(
                     model.train_model,
-                    run_id,
+                    run_ids[0],
                     model._training_files[TRAINING_SETTINGS_ENTRY],
                 )
         model.save(output, overwrite=args.overwrite)

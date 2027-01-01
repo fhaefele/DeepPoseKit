@@ -11,7 +11,7 @@ with models, videos, and annotation datasets.
 
 ## Changes in this fork
 
-- **Updated runtime.** Use Python 3.12, TensorFlow 2.21, and Keras 3 with
+- **Updated runtime.** Use Python 3.12, PyTorch 2.11, and Keras 3 with
   locked uv installs and optional NVIDIA GPU support on Linux and WSL2.
   [Installation](#installation)
 - **Legacy model migration.** Load supported legacy HDF5 checkpoints,
@@ -39,19 +39,95 @@ uv run --locked python -c "from deepposekit.models import StackedDenseNet"
 
 ### NVIDIA GPU on Linux or WSL2
 
-Install the `gpu` extra on x86-64 Linux or WSL2 to add the CUDA libraries and
-compiler. `deepposekit` sets up those paths automatically. TensorFlow uses a
-visible NVIDIA GPU when available and runs on CPU when it sees no GPU.
+The checkout installs CPU wheels by default. On x86-64 Linux or WSL2 with a
+compatible NVIDIA driver, select the CUDA 12.8 build of PyTorch instead.
 
 ```bash
-uv sync --locked --extra gpu
-uv run --locked deepposekit doctor
+uv sync --locked --no-group cpu --extra gpu
+uv run --locked --no-group cpu --extra gpu deepposekit doctor
 ```
 
-`doctor` reports the command, DeepPoseKit, Python, TensorFlow, and Keras
-versions, the installed CUDA runtime, and whether TensorFlow can see a GPU.
-Set `CUDA_VISIBLE_DEVICES=-1` to run a command on CPU.
-[TensorFlow GPU installation guide](https://www.tensorflow.org/install/pip)
+Use the same flags on subsequent `uv run` commands to keep the CUDA build.
+`doctor` reports the PyTorch and Keras versions, active Keras backend, CUDA
+runtime, and visible devices. Set `CUDA_VISIBLE_DEVICES=-1` to run on CPU.
+[PyTorch installation guide](https://pytorch.org/get-started/locally/)
+
+DeepPoseKit selects the PyTorch backend when imported. If your notebook
+imports Keras first, set `KERAS_BACKEND=torch` before starting Python.
+The default training and prediction workflows only need PyTorch. The Keras
+TensorBoard callback still requires TensorFlow. Use `CSVLogger` to log metrics
+without TensorFlow. PyTorch training supports one step per execution.
+
+### Select and compare backends
+
+| `--backend` | Training output | Runtime |
+| --- | --- | --- |
+| `keras-torch` (default) | `.keras` | Keras on PyTorch |
+| `keras-tensorflow` | `.keras` | Keras on optional TensorFlow 2.21 |
+| `torch` | `.pt` | Native PyTorch for supported StackedDenseNet models |
+
+CLI flags override `backend`, `device` and `precision` in the training TOML's
+`[runtime]` table. A `.pt` file selects native PyTorch. For prediction and
+evaluation without an explicit backend, the CLI honors `KERAS_BACKEND` and
+otherwise uses a saved TensorFlow runtime if installed. Run each Keras
+backend in a separate process.
+
+```bash
+# Compare all three on CPU. Use a new output directory for each run.
+uv run --locked --extra tensorflow deepposekit benchmark training.toml \
+    --backends all --device cpu --init-from initial.keras \
+    --validation holdout.h5 --output-dir comparison
+
+# TensorFlow GPU and PyTorch GPU use separate environments.
+uv run --locked --no-group cpu --extra tensorflow-gpu deepposekit doctor \
+    --backend keras-tensorflow --device cuda
+uv run --locked --no-group cpu --extra gpu deepposekit train training.toml \
+    --backend torch --device cuda --precision tf32 --output native.pt
+```
+
+For a controlled comparison, share initial weights with `--init-from`, set
+`random_seed` and `shuffle = false` in both `[generator]` and `[training]`,
+and use an independent holdout. When omitted, the benchmark disables extra
+batch shuffling and uses the saved split seed, training seed or 1, in that order.
+The report includes process startup, training
+and saving in the training time. Evaluation runs separately. Compare the
+recorded devices and precision modes before interpreting timings. For GPU
+comparisons run `--backends keras-torch torch` and `--backends keras-tensorflow`
+separately, using the corresponding extras and separate output directories.
+
+Use `--verbose 2` with `train` or `benchmark` for one summary per epoch,
+`--verbose 1` for batch progress or `--verbose 0` for quiet training. This
+overrides `verbose` in the TOML `[training]` table. Native CLI training
+defaults to batch progress in a terminal and epoch summaries in a log.
+Progress goes to stderr, leaving stdout for the checkpoint path or JSON.
+The benchmark also saves each backend's output in `<backend>.train.log`.
+Validation loss appears when the training recipe includes validation data.
+An external `--validation` holdout is scored after training.
+
+Native training uses Adam and MSE. From scratch it initializes through Keras
+on CPU. It can also start from a supported `.keras` or `.pt` file. Use
+`--resume --init-from previous.pt` to continue for the requested number of
+additional epochs with saved optimizer and scheduler state. Inspect the
+embedded recipe and resolved settings with `inspect native.pt --training-config`
+and `inspect native.pt --training-settings`. For legacy HDF5 models, first
+use `convert` with a Keras backend. TF32 and native training's BF16 mode
+require compatible NVIDIA GPUs.
+
+A shared recipe may use `TerminateOnNaN`, `ReduceLROnPlateau` and
+`EarlyStopping`. Omit callbacks that write files. For shared augmentation
+set `use_graph = false` in `[generator]` and use the following table in place
+of `[generator].augmenter`. Keras uses imaug
+and native PyTorch uses tensor operations. Both apply horizontal flips, then
+counterclockwise rotation in degrees and uniform scaling. Random draws and
+pixel interpolation can differ. Use `--augmentation-engine none` for an
+unaugmented training run.
+
+```toml
+[augmentation]
+flip_probability = 0.5
+rotations = [-12, -6, 0, 6, 12]
+scales = [0.9, 1.0, 1.1]
+```
 
 ## Command line
 
@@ -61,15 +137,15 @@ without a checkout, replace `CLI_REF` with a fork tag or commit containing the C
 
 ```bash
 fork='git+https://github.com/fhaefele/DeepPoseKit.git@CLI_REF'
-uv tool install --python 3.12 "$fork"
+uv tool install --python 3.12 --torch-backend cpu "$fork"
 deepposekit --help
-uvx --python 3.12 --from "$fork" deepposekit --help
+uvx --python 3.12 --torch-backend cpu --from "$fork" deepposekit --help
 ```
 
-For a GPU tool install, select the extra once and use the same commands.
+For a GPU tool install on x86-64 Linux or WSL2, select the CUDA wheel index.
 
 ```bash
-uv tool install --python 3.12 "deepposekit[gpu] @ $fork"
+uv tool install --python 3.12 --torch-backend cu128 "$fork"
 deepposekit train training.toml
 ```
 
@@ -296,6 +372,11 @@ lists the architecture options for the public fly checkpoint. Prediction accepts
 both full legacy checkpoints and modern `.keras` files. The output is a NumPy
 array of `(frames, keypoints, 3)` with `(x, y, confidence)` in input frame order.
 
+For long recordings, try `--compile` on `predict`, `evaluate`, or `dataset prelabel`.
+PyTorch compiles the heatmap network on the first full batch and reuses it
+across recordings in the same command. Short batches run eagerly. Compilation
+can take longer than processing a short video, so it is off by default.
+
 A custom reader can add preprocessing or read another recording format.
 The runnable [videoreader.py example](examples/videoreader.py) uses
 `VideoReader` and adds grayscale and rotation options.
@@ -399,6 +480,15 @@ deepposekit imgaug preview --annotations fly-annotations.h5 \
   --augment '{ name = "FlipAxis", axis = 1, p = 0.5 }' \
   --frame 42 --output preview.png
 ```
+
+The lock pins [upstream `imaug`](https://github.com/imaug/imaug/commit/341df6f98589171b389d707e94116ab9a97c43d8).
+Existing `imgaug` imports, CLI commands and TOML recipes still work. DeepPoseKit
+supplies `opencv-python` for both augmentation and video processing. Keep the
+original lockfile to reproduce older runs because the same seed can produce
+different images and keypoints under `imgaug` and `imaug`. On read-only installs,
+point `NUMBA_CACHE_DIR` at a writable directory if the user cache is also read-only.
+[Issue #47](https://github.com/fhaefele/DeepPoseKit/issues/47) tracks the switch
+to a release with optional OpenCV dependencies.
 
 ### Review and refine predictions
 
@@ -524,9 +614,9 @@ On Linux or WSL2 with an NVIDIA GPU, install the CUDA extra once and run
 the workflow with a GPU check.
 
 ```bash
-uv sync --locked --extra gpu
-uv run --locked deepposekit doctor
-uv run --locked python examples/cli_workflow.py --require-gpu
+uv sync --locked --no-group cpu --extra gpu
+uv run --locked --no-group cpu --extra gpu deepposekit doctor
+uv run --locked --no-group cpu --extra gpu python examples/cli_workflow.py --require-gpu
 ```
 
 Use `--output-dir cli-demo` to keep the generated files in a new directory.

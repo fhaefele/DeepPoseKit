@@ -13,7 +13,42 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import contextmanager
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import h5py
 import numpy as np
+
+
+def read_skeleton_names(file, count):
+    names = file.get("skeleton_names")
+    if not (
+        isinstance(names, h5py.Dataset)
+        and names.shape == (count,)
+        and h5py.check_string_dtype(names.dtype) is not None
+    ):
+        return None
+    values = names.asstr(encoding="utf-8", errors="replace")[:].tolist()
+    if all(value and "\ufffd" not in value for value in values) and len(set(values)) == count:
+        return values
+    return None
+
+
+def split_indices(index, n_validation, rng):
+    """Keep training rows in source order and validation rows in draw order."""
+    validation = rng.choice(index, n_validation, replace=False)
+    return index[~np.isin(index, validation)], validation
+
+
+def epoch_order(n_train, n_validation, shuffle, rng):
+    train = np.arange(n_train)
+    validation = np.arange(n_validation)
+    if shuffle:
+        rng.shuffle(train)
+        rng.shuffle(validation)
+    return train, validation
 
 
 def get_json_type(obj):
@@ -46,3 +81,15 @@ def get_json_type(obj):
         return obj.__name__
 
     raise TypeError("Not JSON Serializable:", obj)
+
+
+@contextmanager
+def atomic_output(path, overwrite):
+    """Publish a complete artifact on the same filesystem."""
+    with TemporaryDirectory(dir=path.parent, prefix=".deepposekit-") as directory:
+        temporary = Path(directory) / path.name
+        yield temporary
+        if overwrite:
+            os.replace(temporary, path)
+        else:
+            os.link(temporary, path)

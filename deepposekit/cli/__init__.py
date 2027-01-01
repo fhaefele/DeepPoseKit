@@ -1,11 +1,12 @@
 """DeepPoseKit command line and shell completion."""
 
 import argparse
+import os
+import sys
 from decimal import Decimal, InvalidOperation
 from functools import partial
 from math import isfinite
 from pathlib import Path
-import sys
 
 import argcomplete
 from argcomplete.completers import DirectoriesCompleter, FilesCompleter
@@ -26,6 +27,16 @@ def _path(parser, name, *extensions, **options):
     if extensions:
         action.completer = FilesCompleter(allowednames=extensions)
     return action
+
+
+def add_verbosity(parser):
+    parser.add_argument(
+        "--verbose", type=int, choices=(0, 1, 2),
+        help=(
+            "Override training progress on stderr. Use 0 for silent, "
+            "1 for batch updates or 2 for epoch summaries."
+        ),
+    )
 
 
 def _count(value):
@@ -79,6 +90,22 @@ def make_parser(
         parser.command_groups.setdefault(group, []).append((name, description))
         return commands.add_parser(name, description=description)
 
+    from deepposekit.cli.runtime import BACKENDS, DEVICES, ENGINES, PRECISIONS
+
+    def runtime_options(subparser, *, backend_only=False):
+        subparser.add_argument(
+            "--backend", choices=BACKENDS,
+            help="Execution backend. Native .pt files use torch. Keras defaults to PyTorch.",
+        )
+        if not backend_only:
+            subparser.add_argument("--device", choices=DEVICES, help="Device (default: auto).")
+            subparser.add_argument(
+                "--precision", choices=PRECISIONS,
+                help="Arithmetic mode. BF16 is available for native torch training only.",
+            )
+        else:
+            subparser.set_defaults(device=None, precision=None)
+
     def output_options(subparser):
         subparser.add_argument(
             "--overwrite", action="store_true", help="Replace an existing output."
@@ -90,6 +117,15 @@ def make_parser(
             type=_count,
             default=8,
             help="Frames per batch (default: 8).",
+        )
+
+    def inference_options(subparser):
+        runtime_options(subparser)
+        batch_option(subparser)
+        subparser.add_argument(
+            "--compile",
+            action="store_true",
+            help="Compile full batches with PyTorch for long runs. Short batches run eagerly.",
         )
 
     def reader_options(subparser, configure=None):
@@ -228,6 +264,7 @@ def make_parser(
     _path(
         prelabel,
         "--model",
+        "pt",
         "keras",
         "h5",
         "hdf5",
@@ -245,7 +282,7 @@ def make_parser(
     prelabel.add_argument(
         "--dataset", default="images", help="Image dataset key (default: images)."
     )
-    batch_option(prelabel)
+    inference_options(prelabel)
     output_options(prelabel)
 
     merge = dataset_commands.add_parser(
@@ -439,6 +476,7 @@ def make_parser(
         "h5",
         "hdf5",
         "keras",
+        "pt",
         help="Annotation HDF5 file or checkpoint.",
     )
     inspect.add_argument(
@@ -465,6 +503,7 @@ def make_parser(
         "h5",
         "hdf5",
         "keras",
+        "pt",
         help="Full checkpoint to fine-tune.",
     )
     _path(
@@ -486,7 +525,24 @@ def make_parser(
         "Configure a custom generator in `[data]` or with `--custom-generator`. "
         "`--custom-generator-args` replaces the TOML arguments and forwards every remaining token."
     )
+    runtime_options(train)
+    add_verbosity(train)
+    _path(train, "--output", "keras", "pt", help="Override the TOML checkpoint path.")
+    train.add_argument(
+        "--resume", action="store_true",
+        help="Continue native Adam and scheduler state from --init-from FILE.pt.",
+    )
+    train.add_argument(
+        "--augmentation-engine", choices=ENGINES,
+        help="Override the recipe's augmentation engine. Choose none to disable transforms.",
+    )
     output_options(train)
+    runtime_options(inspect, backend_only=True)
+    from deepposekit.cli import benchmark
+
+    benchmark.configure(command(
+        "benchmark", "Model workflow", "Compare training backends in separate processes."
+    ))
 
     evaluate = command(
         "evaluate", "Model workflow", "Measure keypoint error on labeled frames."
@@ -497,6 +553,7 @@ def make_parser(
         "h5",
         "hdf5",
         "keras",
+        "pt",
         help="Full DeepPoseKit checkpoint.",
     )
     _path(evaluate, "annotations", "h5", help="Labeled holdout HDF5 file.")
@@ -504,7 +561,7 @@ def make_parser(
     evaluate.add_argument(
         "--dataset", default="images", help="Image dataset key (default: images)."
     )
-    batch_option(evaluate)
+    inference_options(evaluate)
     output_options(evaluate)
 
     predict = command(
@@ -516,6 +573,7 @@ def make_parser(
         "h5",
         "hdf5",
         "keras",
+        "pt",
         help="Full DeepPoseKit checkpoint.",
     )
     _path(
@@ -535,7 +593,7 @@ def make_parser(
         action="store_true",
         help="Include subfolders of input directories.",
     )
-    batch_option(predict)
+    inference_options(predict)
     output_options(predict)
     reader_options(predict, configure_predict)
     predict.reference_notes.append(
@@ -556,11 +614,13 @@ def make_parser(
     )
     output_options(convert)
 
-    command(
+    runtime_options(convert, backend_only=True)
+    doctor = command(
         "doctor",
         "Environment and tools",
         "Report package versions and available devices.",
     )
+    runtime_options(doctor)
     completion = command(
         "completion", "Environment and tools", "Print shell completion code."
     )
@@ -692,35 +752,39 @@ def main(
         ):
             parser.error("--count and --seed require --sample diverse")
 
-    needs_cuda = args.command in {
-        "predict",
-        "evaluate",
-        "train",
-        "convert",
-        "doctor",
-    } or (args.command == "dataset" and args.dataset_command == "prelabel")
+    def launch_tensorflow():
+        from _deepposekit_gpu import prepare_cuda
+
+        main_spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+        if main_spec is not None and main_spec.name == f"{cuda_module}.__main__":
+            launch = sys.orig_argv[1:]
+        else:
+            launch = ["-m", cuda_module, *argv]
+        prepare_cuda(["-P", *launch])
+
     try:
-        if executable and cuda_module is not None and needs_cuda:
-            from _deepposekit_gpu import prepare_cuda
+        if args.command == "benchmark":
+            from deepposekit.cli import benchmark
 
-            main_spec = getattr(sys.modules.get("__main__"), "__spec__", None)
-            if main_spec is not None and main_spec.name == f"{cuda_module}.__main__":
-                launch = sys.orig_argv[1:]
-            else:
-                launch = ["-m", cuda_module, *argv]
-            prepare_cuda(["-P", *launch])
-
+            args.cuda_module = cuda_module or "deepposekit"
+            return benchmark.run(args)
         if args.command == "imgaug":
             from deepposekit.cli.augmentations import run
 
             run(args)
         else:
-            from deepposekit.cli import operations
+            from contextlib import nullcontext
+            from deepposekit.cli.runtime import execution
 
-            if args.command == "doctor":
-                args.command_name = prog
-                args.command_version = version
-            operations.run(args)
+            launcher = launch_tensorflow if executable and cuda_module is not None else None
+            runtime = execution(args, launcher) if hasattr(args, "backend") else nullcontext()
+            with runtime:
+                from deepposekit.cli import operations
+
+                if args.command == "doctor":
+                    args.command_name = prog
+                    args.command_version = version
+                operations.run(args)
     except KeyboardInterrupt:
         parser.show_error("Interrupted.")
         return 130

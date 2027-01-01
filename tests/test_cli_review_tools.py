@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import tomllib
 import unittest
+from unittest.mock import patch
 
 import cv2
 import h5py
@@ -28,6 +29,22 @@ def invoke(*args):
     with redirect_stdout(out), redirect_stderr(err):
         code = main([str(value) for value in args])
     return code, out.getvalue(), err.getvalue()
+
+
+class AugmentationDependencies(unittest.TestCase):
+    def test_defocus_uses_the_project_opencv_install(self):
+        from imgaug import augmenters as iaa
+
+        lock = Path(__file__).resolve().parents[1] / "uv.lock"
+        packages = tomllib.loads(lock.read_text())["package"]
+        providers = {p["name"] for p in packages if p["name"].startswith("opencv-")}
+        self.assertEqual(providers, {"opencv-python"})
+        pixels = np.zeros((96, 96, 3), dtype=np.uint8)
+        pixels[32:64, 32:64] = 255
+        blurred = iaa.imgcorruptlike.DefocusBlur(severity=1)(image=pixels.copy())
+        self.assertEqual(blurred.shape, pixels.shape)
+        self.assertEqual(blurred.dtype, pixels.dtype)
+        self.assertTrue(np.any((blurred > 0) & (blurred < 255)))
 
 
 class SkeletonLoadingTests(unittest.TestCase):
@@ -158,9 +175,91 @@ class ReviewTools(unittest.TestCase):
         nested = self.succeeds("imgaug", "toml", "BlendAlpha")
         (entry,) = tomllib.loads(nested)["generator"]["augmenter"]
         self.assertEqual(entry["foreground"][0]["name"], "GaussianBlur")
-        self.assertEqual(invoke("imgaug", "toml", "SomeOf")[0], 1)
+        some = self.succeeds("imgaug", "toml", "SomeOf")
+        (entry,) = tomllib.loads(some)["generator"]["augmenter"]
+        self.assertEqual(entry["name"], "SomeOf")
+        (choice,) = build_augmenters(data, [entry])
+        sample = np.zeros((32, 32, 1), dtype=np.uint8)
+        changed = choice(image=sample.copy())
+        self.assertTrue(np.all(changed == 10) or np.all(changed == 20))
         with self.assertRaisesRegex(ValueError, "axis must be"):
             build_augmenters(data, [{"name": "FlipAxis", "axis": 2, "p": 1.0}])
+
+    def test_shared_affine_uses_pixel_centers_without_changing_legacy_affine(self):
+        from deepposekit.cli.augmentations import configure_augmentation
+
+        image = np.zeros((1, 8, 8, 1), np.uint8)
+        image[0, 2, 1] = 255
+        points = np.array([[[1., 2.]]])
+        generator = {}
+        configure_augmentation({"augmentation": {"rotations": [180]}}, generator)
+        shared, = build_augmenters(None, generator["augmenter"])
+        legacy, = build_augmenters(None, [{"name": "Affine", "rotate": 180}])
+        for affine, expected in ((shared, [6, 5]), (legacy, [7, 6])):
+            images, labels = affine(images=image.copy(), keypoints=points.copy())
+            self.assertEqual(images[0, 5, 6, 0], 255)
+            np.testing.assert_allclose(labels[0, 0], expected)
+
+        # A 2x zoom about (4, 4) moves (3, 5) to (2, 6).
+        generator = {}
+        configure_augmentation({"augmentation": {"scales": [2]}}, generator)
+        zoom, = build_augmenters(None, generator["augmenter"])
+        image = np.zeros((1, 9, 9, 1), np.uint8)
+        image[0, 5, 3] = 255
+        images, labels = zoom(images=image, keypoints=np.array([[[3., 5.]]]))
+        self.assertEqual(images[0, 6, 2, 0], 255)
+        np.testing.assert_allclose(labels[0, 0], [2, 6])
+
+    def test_shared_augmentation_matches_keras_and_seeded_preview(self):
+        from deepposekit.cli import augmentations
+        from deepposekit.cli.training import read_training_config
+
+        config = self.path / "shared.toml"
+        data = '[data]\nannotations = "annotations.h5"\n'
+        config.write_text(data + """
+[augmentation]
+engine = "imaug"
+flip_probability = 1.0
+rotations = [90]
+""")
+        parsed = read_training_config(config, for_weights=True)
+        data_generator = DataGenerator(str(self.annotations))
+        transforms = build_augmenters(data_generator, parsed.generator_options["augmenter"])
+        training = TrainingGenerator(data_generator, augmenter=transforms, validation_split=0.5)
+        images, labels = training.augment(self.images[:1], self.points[:1])
+        # Horizontal flip followed by a counterclockwise quarter-turn transposes
+        # the image, and the flip swaps left/right landmark identities.
+        self.assertEqual(images[0, 3, 2, 0], 255)
+        np.testing.assert_allclose(labels[0], [[7, 8], [2, 3]])
+        preview = ("imgaug", "preview", "--config", config, "--samples", 2, "--seed", 7)
+        shared = self.path / "shared.png"
+        with patch.object(augmentations, "_draw_panel", wraps=augmentations._draw_panel) as draw:
+            self.succeeds(*preview, "--output", shared)
+        _, panel, coordinates, *_ = draw.call_args.args
+        np.testing.assert_array_equal(panel, images[0])
+        np.testing.assert_allclose(coordinates, labels[0])
+
+        legacy = """
+[generator]
+augmenter = [
+    {name = "FlipAxis", axis = 1, p = 1.0},
+    {name = "Affine", mode = "reflect", rotate = [12.0, -6.0], scale = [0.9, 1.1]},
+]
+"""
+        output = self.path / "disabled.png"
+        config.write_text(data + legacy + '\n[augmentation]\nengine = "none"\n')
+        self.assertNotIn("augmenter", read_training_config(config, for_weights=True).generator_options)
+        code, _, error = invoke(*preview, "--output", output)
+        self.assertEqual(code, 1)
+        self.assertIn("disabled", error)
+        self.assertFalse(output.exists())
+
+        config.write_text(data + legacy + '\n[augmentation]\nengine = "native"\n')
+        code, _, error = invoke(*preview, "--output", output)
+        self.assertEqual(code, 1)
+        self.assertIn("native", error)
+        self.assertFalse(output.exists())
+        self.succeeds(*preview, "--augment", '{name="Add", value=10}', "--output", output)
 
     def test_saved_overlay_geometry_trace_and_failed_replacement(self):
         reader = self.path / "reader.py"

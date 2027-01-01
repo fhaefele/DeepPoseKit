@@ -22,6 +22,7 @@ The checked examples use the inputs prepared by [the runnable CLI workflow](../e
 - [`predictions outliers`](#deepposekit-predictions-outliers)
 - [`inspect`](#deepposekit-inspect)
 - [`train`](#deepposekit-train)
+- [`benchmark`](#deepposekit-benchmark)
 - [`evaluate`](#deepposekit-evaluate)
 - [`predict`](#deepposekit-predict)
 - [`convert`](#deepposekit-convert)
@@ -135,7 +136,7 @@ deepposekit dataset append labeled.h5 --source clip.avi --gray --frames frames.c
 Suggest labels for unreviewed keypoints.
 
 ```text
-deepposekit dataset prelabel [-h] [--color {auto,always,never}] --model MODEL --output OUTPUT [--dataset DATASET] [--batch-size BATCH_SIZE] [--overwrite] annotations
+deepposekit dataset prelabel [-h] [--color {auto,always,never}] --model MODEL --output OUTPUT [--dataset DATASET] [--backend {keras-torch,torch,keras-tensorflow}] [--device {auto,cpu,cuda}] [--precision {default,fp32,tf32,bf16}] [--batch-size BATCH_SIZE] [--compile] [--overwrite] annotations
 ```
 
 | Argument or flags | Required | Default | Description |
@@ -146,7 +147,11 @@ deepposekit dataset prelabel [-h] [--color {auto,always,never}] --model MODEL --
 | `--model` | Yes | — | Full DeepPoseKit checkpoint. |
 | `--output` | Yes | — | Annotation file with suggestions. |
 | `--dataset` | No | `"images"` | Image dataset key (default: images). |
+| `--backend` | No | — | Execution backend. Native .pt files use torch. Keras defaults to PyTorch. Values `keras-torch`, `torch`, `keras-tensorflow`. |
+| `--device` | No | — | Device (default: auto). Values `auto`, `cpu`, `cuda`. |
+| `--precision` | No | — | Arithmetic mode. BF16 is available for native torch training only. Values `default`, `fp32`, `tf32`, `bf16`. |
 | `--batch-size` | No | `8` | Frames per batch (default: 8). |
+| `--compile` | No | `false` | Compile full batches with PyTorch for long runs. Short batches run eagerly. |
 | `--overwrite` | No | `false` | Replace an existing output. |
 
 
@@ -415,7 +420,7 @@ deepposekit predictions outliers predictions.npy --output candidates.csv
 Show dataset or checkpoint metadata.
 
 ```text
-deepposekit inspect [-h] [--color {auto,always,never}] [--dataset DATASET] [--training-config | --training-settings] input
+deepposekit inspect [-h] [--color {auto,always,never}] [--dataset DATASET] [--training-config | --training-settings] [--backend {keras-torch,torch,keras-tensorflow}] input
 ```
 
 | Argument or flags | Required | Default | Description |
@@ -426,6 +431,7 @@ deepposekit inspect [-h] [--color {auto,always,never}] [--dataset DATASET] [--tr
 | `--dataset` | No | `"images"` | Image dataset key (default: images). |
 | `--training-config` | No | `false` | Extract the embedded training TOML. |
 | `--training-settings` | No | `false` | Extract recorded training settings as JSON. |
+| `--backend` | No | — | Execution backend. Native .pt files use torch. Keras defaults to PyTorch. Values `keras-torch`, `torch`, `keras-tensorflow`. |
 
 Use at most one of `--training-config`, `--training-settings`.
 
@@ -440,7 +446,7 @@ deepposekit inspect labeled.h5
 Train or fine-tune from a TOML config.
 
 ```text
-deepposekit train [-h] [--color {auto,always,never}] [--init-from INIT_FROM] [--custom-generator CUSTOM_GENERATOR] [--custom-generator-args ...] [--overwrite] config
+deepposekit train [-h] [--color {auto,always,never}] [--init-from INIT_FROM] [--custom-generator CUSTOM_GENERATOR] [--custom-generator-args ...] [--backend {keras-torch,torch,keras-tensorflow}] [--device {auto,cpu,cuda}] [--precision {default,fp32,tf32,bf16}] [--verbose {0,1,2}] [--output OUTPUT] [--resume] [--augmentation-engine {imaug,native,none}] [--overwrite] config
 ```
 
 | Argument or flags | Required | Default | Description |
@@ -451,6 +457,13 @@ deepposekit train [-h] [--color {auto,always,never}] [--init-from INIT_FROM] [--
 | `--init-from` | No | — | Full checkpoint to fine-tune. |
 | `--custom-generator` | No | — | Python file with a create_generator factory. Overrides the TOML path. |
 | `--custom-generator-args` | No | — | Forward the remaining arguments to the custom generator. Overrides the TOML arguments. |
+| `--backend` | No | — | Execution backend. Native .pt files use torch. Keras defaults to PyTorch. Values `keras-torch`, `torch`, `keras-tensorflow`. |
+| `--device` | No | — | Device (default: auto). Values `auto`, `cpu`, `cuda`. |
+| `--precision` | No | — | Arithmetic mode. BF16 is available for native torch training only. Values `default`, `fp32`, `tf32`, `bf16`. |
+| `--verbose` | No | — | Override training progress on stderr. Use 0 for silent, 1 for batch updates or 2 for epoch summaries. Values `0`, `1`, `2`. |
+| `--output` | No | — | Override the TOML checkpoint path. |
+| `--resume` | No | `false` | Continue native Adam and scheduler state from --init-from FILE.pt. |
+| `--augmentation-engine` | No | — | Override the recipe's augmentation engine. Choose none to disable transforms. Values `imaug`, `native`, `none`. |
 | `--overwrite` | No | `false` | Replace an existing output. |
 
 
@@ -462,12 +475,33 @@ Train a model from a TOML file.
 deepposekit train training.toml
 ```
 
+## deepposekit benchmark
+
+Compare training backends in separate processes.
+
+```text
+deepposekit benchmark [-h] [--color {auto,always,never}] [--verbose {0,1,2}] [--backends {all,keras-torch,torch,keras-tensorflow} [{all,keras-torch,torch,keras-tensorflow} ...]] --output-dir OUTPUT_DIR [--init-from INIT_FROM] [--validation VALIDATION] [--device {auto,cpu,cuda}] config
+```
+
+| Argument or flags | Required | Default | Description |
+| --- | --- | --- | --- |
+| `-h`, `--help` | No | — | show this help message and exit |
+| `--color` | No | `"auto"` | Terminal colors (default: auto). Values `auto`, `always`, `never`. |
+| `--verbose` | No | — | Override training progress on stderr. Use 0 for silent, 1 for batch updates or 2 for epoch summaries. Values `0`, `1`, `2`. |
+| `config` | Yes | — | Shared training config without file-writing callbacks. |
+| `--backends` | No | `["all"]` | Run each selected backend once, in order (default: all). Values `all`, `keras-torch`, `torch`, `keras-tensorflow`. |
+| `--output-dir` | Yes | — | New directory for checkpoints, logs and report.json. |
+| `--init-from` | No | — | Shared initial .keras checkpoint. |
+| `--validation` | No | — | Evaluate each checkpoint on this holdout. |
+| `--device` | No | — | Device requested for training and evaluation (default: config or auto). Values `auto`, `cpu`, `cuda`. |
+
+
 ## deepposekit evaluate
 
 Measure keypoint error on labeled frames.
 
 ```text
-deepposekit evaluate [-h] [--color {auto,always,never}] [--output OUTPUT] [--dataset DATASET] [--batch-size BATCH_SIZE] [--overwrite] checkpoint annotations
+deepposekit evaluate [-h] [--color {auto,always,never}] [--output OUTPUT] [--dataset DATASET] [--backend {keras-torch,torch,keras-tensorflow}] [--device {auto,cpu,cuda}] [--precision {default,fp32,tf32,bf16}] [--batch-size BATCH_SIZE] [--compile] [--overwrite] checkpoint annotations
 ```
 
 | Argument or flags | Required | Default | Description |
@@ -478,7 +512,11 @@ deepposekit evaluate [-h] [--color {auto,always,never}] [--output OUTPUT] [--dat
 | `annotations` | Yes | — | Labeled holdout HDF5 file. |
 | `--output` | No | — | Write metrics to JSON. |
 | `--dataset` | No | `"images"` | Image dataset key (default: images). |
+| `--backend` | No | — | Execution backend. Native .pt files use torch. Keras defaults to PyTorch. Values `keras-torch`, `torch`, `keras-tensorflow`. |
+| `--device` | No | — | Device (default: auto). Values `auto`, `cpu`, `cuda`. |
+| `--precision` | No | — | Arithmetic mode. BF16 is available for native torch training only. Values `default`, `fp32`, `tf32`, `bf16`. |
 | `--batch-size` | No | `8` | Frames per batch (default: 8). |
+| `--compile` | No | `false` | Compile full batches with PyTorch for long runs. Short batches run eagerly. |
 | `--overwrite` | No | `false` | Replace an existing output. |
 
 
@@ -493,7 +531,7 @@ deepposekit evaluate model.keras holdout.h5 --output metrics.json
 Write keypoint predictions for recordings.
 
 ```text
-deepposekit predict [-h] [--color {auto,always,never}] [--output-dir OUTPUT_DIR] [--recursive] [--batch-size BATCH_SIZE] [--overwrite] [--gray] [--custom-reader CUSTOM_READER] [--custom-reader-args ...] checkpoint PATH [PATH ...]
+deepposekit predict [-h] [--color {auto,always,never}] [--output-dir OUTPUT_DIR] [--recursive] [--backend {keras-torch,torch,keras-tensorflow}] [--device {auto,cpu,cuda}] [--precision {default,fp32,tf32,bf16}] [--batch-size BATCH_SIZE] [--compile] [--overwrite] [--gray] [--custom-reader CUSTOM_READER] [--custom-reader-args ...] checkpoint PATH [PATH ...]
 ```
 
 | Argument or flags | Required | Default | Description |
@@ -504,7 +542,11 @@ deepposekit predict [-h] [--color {auto,always,never}] [--output-dir OUTPUT_DIR]
 | `paths` | Yes | — | Input followed by an output .npy, or one or more inputs with --output-dir. |
 | `--output-dir` | No | — | Write one .npy per recording and reader stream under this directory. |
 | `--recursive` | No | `false` | Include subfolders of input directories. |
+| `--backend` | No | — | Execution backend. Native .pt files use torch. Keras defaults to PyTorch. Values `keras-torch`, `torch`, `keras-tensorflow`. |
+| `--device` | No | — | Device (default: auto). Values `auto`, `cpu`, `cuda`. |
+| `--precision` | No | — | Arithmetic mode. BF16 is available for native torch training only. Values `default`, `fp32`, `tf32`, `bf16`. |
 | `--batch-size` | No | `8` | Frames per batch (default: 8). |
+| `--compile` | No | `false` | Compile full batches with PyTorch for long runs. Short batches run eagerly. |
 | `--overwrite` | No | `false` | Replace an existing output. |
 | `--gray` | No | `false` | Read grayscale frames. |
 | `--custom-reader` | No | — | Python file with a create_reader factory. |
@@ -526,7 +568,7 @@ deepposekit predict model.keras clip.avi predictions.npy --gray --batch-size 2
 Convert a legacy HDF5 checkpoint to .keras.
 
 ```text
-deepposekit convert [-h] [--color {auto,always,never}] [--config CONFIG] [--overwrite] input output
+deepposekit convert [-h] [--color {auto,always,never}] [--config CONFIG] [--overwrite] [--backend {keras-torch,torch,keras-tensorflow}] input output
 ```
 
 | Argument or flags | Required | Default | Description |
@@ -537,6 +579,7 @@ deepposekit convert [-h] [--color {auto,always,never}] [--config CONFIG] [--over
 | `output` | Yes | — | Output Keras checkpoint. |
 | `--config` | No | — | Matching training config for legacy weights only. |
 | `--overwrite` | No | `false` | Replace an existing output. |
+| `--backend` | No | — | Execution backend. Native .pt files use torch. Keras defaults to PyTorch. Values `keras-torch`, `torch`, `keras-tensorflow`. |
 
 
 ## deepposekit doctor
@@ -544,13 +587,16 @@ deepposekit convert [-h] [--color {auto,always,never}] [--config CONFIG] [--over
 Report package versions and available devices.
 
 ```text
-deepposekit doctor [-h] [--color {auto,always,never}]
+deepposekit doctor [-h] [--color {auto,always,never}] [--backend {keras-torch,torch,keras-tensorflow}] [--device {auto,cpu,cuda}] [--precision {default,fp32,tf32,bf16}]
 ```
 
 | Argument or flags | Required | Default | Description |
 | --- | --- | --- | --- |
 | `-h`, `--help` | No | — | show this help message and exit |
 | `--color` | No | `"auto"` | Terminal colors (default: auto). Values `auto`, `always`, `never`. |
+| `--backend` | No | — | Execution backend. Native .pt files use torch. Keras defaults to PyTorch. Values `keras-torch`, `torch`, `keras-tensorflow`. |
+| `--device` | No | — | Device (default: auto). Values `auto`, `cpu`, `cuda`. |
+| `--precision` | No | — | Arithmetic mode. BF16 is available for native torch training only. Values `default`, `fp32`, `tf32`, `bf16`. |
 
 
 Check the installed versions and devices.

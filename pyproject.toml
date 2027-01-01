@@ -21,10 +21,10 @@ classifiers = [
 dependencies = [
     "argcomplete>=3.5,<4",
     "h5py",
-    "imgaug==0.4.0",
+    "imaug @ git+https://github.com/imaug/imaug.git@341df6f98589171b389d707e94116ab9a97c43d8",
     "keras==3.15.1",
     "matplotlib",
-    # imgaug 0.4.0 uses NumPy 1.x APIs; TensorFlow 2.21 requires at least 1.26.
+    # Use the same NumPy version range as the GSOR imgaug baseline.
     "numpy>=1.26,<2",
     # OpenCV wheels from 4.12 onward require NumPy 2 on Python 3.12.
     "opencv-python<4.12",
@@ -32,12 +32,18 @@ dependencies = [
     "pyyaml",
     "rich-argparse>=1.7,<2",
     "scikit-learn",
-    "tensorflow==2.21.0",
+    "torch==2.11.0",
 ]
 
 [project.optional-dependencies]
-gpu = [
+tensorflow = ["tensorflow==2.21.0"]
+# Let TensorFlow supply CUDA libraries and select the CPU Torch wheel below.
+tensorflow-gpu = [
     "tensorflow[and-cuda]==2.21.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "torch==2.11.0",
+]
+gpu = [
+    "torch==2.11.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
 [project.scripts]
@@ -45,6 +51,30 @@ deepposekit = "deepposekit.cli:console_main"
 
 [project.urls]
 Homepage = "https://github.com/jgraving/DeepPoseKit"
+
+[dependency-groups]
+cpu = ["torch==2.11.0"]
+
+[tool.uv]
+default-groups = ["cpu"]
+conflicts = [[{ group = "cpu" }, { extra = "gpu" }, { extra = "tensorflow-gpu" }]]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu128", extra = "gpu", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+    { index = "pytorch-cpu", group = "cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { index = "pytorch-cpu", extra = "tensorflow-gpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
 
 [tool.setuptools]
 py-modules = ["_deepposekit_gpu"]

@@ -14,10 +14,10 @@
 # limitations under the License.
 
 import cv2
-import imgaug as ia
 import numpy as np
 
 MACHINE_EPSILON = np.finfo(np.float64).eps
+MISSING_KEYPOINT = -99999
 
 __all__ = [
     "draw_confidence_maps",
@@ -28,7 +28,27 @@ __all__ = [
     "numpy_to_imgaug",
     "imgaug_to_numpy",
     "keypoint_errors",
+    "normalize_missing_keypoints",
+    "missing_keypoints",
 ]
+
+
+def missing_keypoints(points):
+    """Return a boolean mask of missing pairs in untransformed annotations."""
+    points = np.asarray(points)
+    return (
+        ~np.isfinite(points).all(axis=-1)
+        | (points == -1).all(axis=-1)
+        | (points == MISSING_KEYPOINT).any(axis=-1)
+    )
+
+
+def normalize_missing_keypoints(points):
+    """Canonicalize missing annotation pairs before any geometric transforms."""
+    points = np.asarray(points)
+    result = points.astype(np.result_type(points.dtype, np.float32), copy=True)
+    result[missing_keypoints(points)] = MISSING_KEYPOINT
+    return result
 
 
 def graph_to_edges(graph):
@@ -66,7 +86,7 @@ def graph_to_edges(graph):
 
 def draw_graph(keypoints, height, width, output_shape, graph, sigma=1, linewidth=1):
     # One channel for each edge
-    keypoints = keypoints.copy()
+    missing = (np.asarray(keypoints) == MISSING_KEYPOINT).all(axis=-1)
     edge_labels = graph_to_edges(graph)
     labels = np.unique(edge_labels)
     out_height = output_shape[0]
@@ -81,7 +101,7 @@ def draw_graph(keypoints, height, width, output_shape, graph, sigma=1, linewidth
         edge_confidence = np.zeros((out_height, out_width, lines.shape[0]))
         zeros = np.zeros((height, width, 1), dtype=np.uint8)
         for jdx, (line_idx, line) in enumerate(zip(lines_idx, lines)):
-            if line >= 0:
+            if line >= 0 and not (missing[line_idx] or missing[line]):
                 pt1 = keypoints[line_idx]
                 pt2 = keypoints[line]
                 line_map = cv2.line(
@@ -97,7 +117,7 @@ def draw_graph(keypoints, height, width, output_shape, graph, sigma=1, linewidth
                 )
                 resized = cv2.resize(blurred, (out_width, out_height)) + MACHINE_EPSILON
                 edge_confidence[..., jdx] = resized
-        edge_confidence = edge_confidence[..., 1:]
+        edge_confidence = edge_confidence[..., lines >= 0]
         edge_confidence_list.append(edge_confidence)
         confidence[..., idx] = edge_confidence.sum(-1)
     edge_confidence = np.concatenate(edge_confidence_list, -1)
@@ -106,6 +126,7 @@ def draw_graph(keypoints, height, width, output_shape, graph, sigma=1, linewidth
 
 
 def draw_keypoints(keypoints, height, width, output_shape, sigma=1, normalize=True):
+    missing = (np.asarray(keypoints) == MISSING_KEYPOINT).all(axis=-1)
     keypoints = keypoints.copy()
     n_keypoints = keypoints.shape[0]
     out_height = output_shape[0]
@@ -117,6 +138,8 @@ def draw_keypoints(keypoints, height, width, output_shape, sigma=1, normalize=Tr
     yv = np.arange(out_height)
     xx, yy = np.meshgrid(xv, yv)
     for idx in range(n_keypoints):
+        if missing[idx]:
+            continue
         keypoint = keypoints[idx]
         gaussian = (yy - keypoint[1]) ** 2
         gaussian += (xx - keypoint[0]) ** 2
@@ -176,8 +199,21 @@ def draw_confidence_maps(
     return confidence_maps
 
 
+def training_confidence_maps(
+    images, keypoints, graph, output_shape, use_graph, sigma, graph_scale, *, dtype
+):
+    """Draw and scale training targets before casting once for device transfer."""
+    maps = draw_confidence_maps(images, keypoints, graph, output_shape, use_graph, sigma)
+    maps *= 255
+    if use_graph:
+        maps[..., keypoints.shape[1]:] *= graph_scale
+    return maps.astype(dtype, copy=False)
+
+
 def numpy_to_imgaug(image, keypoints):
     """Returns imgaug keypoints"""
+    import imgaug as ia
+
     keypoints_list = []
     for keypoint in keypoints:
         keypoints_list.append(ia.Keypoint(x=keypoint[0], y=keypoint[1]))

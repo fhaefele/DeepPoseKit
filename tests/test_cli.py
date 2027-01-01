@@ -1,5 +1,6 @@
 from contextlib import ExitStack, chdir, redirect_stderr, redirect_stdout
 from importlib.machinery import ModuleSpec
+from importlib.metadata import distributions
 from io import StringIO
 import json
 import os
@@ -26,10 +27,72 @@ def invoke(*args):
     return status, out.getvalue(), err.getvalue()
 
 
+class AugmentationRuntimeTests(unittest.TestCase):
+    def test_only_the_distribution_owning_the_import_supplies_provenance(self):
+        from deepposekit.cli import training
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = root / "imgaug/__init__.py"
+            module.parent.mkdir()
+            module.touch()
+            paths = [str(root), str(root / "shadowed")]
+            for name, folder in (("imgaug", root / "shadowed"), ("imaug", root)):
+                info = folder / f"{name}-1.0.dist-info"
+                info.mkdir(parents=True)
+                (info / "METADATA").write_text(f"Name: {name}\nVersion: 1.0\n")
+                (info / "RECORD").write_text("imgaug/__init__.py,,\n")
+
+            direct = root / "imaug-1.0.dist-info/direct_url.json"
+            commit = "ab" * 20
+            direct.write_text(
+                json.dumps(
+                    {
+                        "url": "https://private@example.org/repo",
+                        "vcs_info": {
+                            "vcs": "git",
+                            "requested_revision": "main",
+                            "commit_id": commit,
+                        },
+                    }
+                )
+            )
+            with (
+                patch.object(training.imgaug, "__file__", str(module)),
+                patch.object(training.imgaug, "__version__", "0.4.0", create=True),
+                patch.object(
+                    training,
+                    "distributions",
+                    new=lambda name: distributions(name=name, path=paths),
+                ),
+            ):
+                expected = {"distribution": "imaug", "version": "1.0"}
+                self.assertEqual(
+                    training._imgaug_runtime(), expected | {"commit_id": commit}
+                )
+                direct.write_text('{"vcs_info":{"commit_id":"private/path"}}')
+                self.assertEqual(training._imgaug_runtime(), expected)
+                direct.write_text("invalid JSON")
+                self.assertEqual(training._imgaug_runtime(), expected)
+                unknown = {"distribution": None, "version": "0.4.0"}
+                paths.remove(str(root))
+                self.assertEqual(training._imgaug_runtime(), unknown)
+                paths.clear()
+                self.assertEqual(training._imgaug_runtime(), unknown)
+                shadow = root / "shadowed/imgaug-1.0.dist-info"
+                shadow.rename(root / shadow.name)
+                paths.append(str(root))
+                self.assertEqual(training._imgaug_runtime(), unknown)
+
+
 class TerminalTests(unittest.TestCase):
     def test_executable_prepares_cuda_and_programmatic_calls_stay_in_process(self):
         with (
             patch.object(sys, "argv", ["deepposekit", "doctor"]),
+            patch.dict(os.environ, {"KERAS_BACKEND": "tensorflow"}),
+            patch.dict(sys.modules, {"keras": None}),
+            patch("deepposekit.cli.runtime.find_spec", return_value=True),
+            patch("deepposekit.cli.runtime._tensorflow_options"),
             patch("_deepposekit_gpu.prepare_cuda") as setup,
             patch("deepposekit.cli.operations.run") as run,
         ):
@@ -51,6 +114,10 @@ class TerminalTests(unittest.TestCase):
                 patch.object(sys.modules["__main__"], "__spec__", spec),
                 patch.object(sys, "orig_argv", [sys.executable, *original]),
                 patch.object(sys, "argv", ["deepposekit/__main__.py", "doctor"]),
+                patch.dict(os.environ, {"KERAS_BACKEND": "tensorflow"}),
+                patch.dict(sys.modules, {"keras": None}),
+                patch("deepposekit.cli.runtime.find_spec", return_value=True),
+                patch("deepposekit.cli.runtime._tensorflow_options"),
                 patch("_deepposekit_gpu.prepare_cuda") as setup,
                 patch("deepposekit.cli.operations.run"),
             ):
@@ -65,6 +132,57 @@ class TerminalTests(unittest.TestCase):
         ):
             self.assertEqual(console_main(), 0)
         setup.assert_not_called()
+
+    def test_default_doctor_runs_without_tensorflow(self):
+        env = os.environ.copy()
+        env.pop("KERAS_BACKEND", None)
+        env["KERAS_TORCH_DEVICE"] = "cpu"
+        result = subprocess.run(
+            [
+                sys.executable, "-c",
+                "import sys; sys.modules['tensorflow'] = None; "
+                "from deepposekit.cli import main; sys.exit(main(['doctor']))",
+            ],
+            env=env,
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+        report = json.loads(result.stdout)
+        self.assertEqual(report["keras_backend"], "torch")
+        self.assertEqual(report["keras_device"], "cpu")
+        self.assertTrue(report["pytorch"])
+        self.assertIn("CPU", report["devices"])
+
+    def test_doctor_skips_cards_invisible_to_cuda_runtime(self):
+        with (
+            patch("torch.cuda.is_available", return_value=False),
+            patch("torch.cuda.device_count", return_value=1),
+            patch("torch.cuda.get_device_name", side_effect=RuntimeError) as name,
+            patch("torch.backends.mps.is_available", return_value=False),
+        ):
+            status, out, err = invoke("doctor")
+        self.assertEqual(status, 0, err)
+        name.assert_not_called()
+        report = json.loads(out)
+        self.assertFalse(report["gpu_available"])
+        self.assertEqual(report["devices"], ["CPU"])
+
+    def test_workflow_observes_training_and_prediction_devices(self):
+        import keras
+        from examples.cli_workflow import EXAMPLES, _check_execution, _prepare
+
+        with TemporaryDirectory() as work, chdir(work), redirect_stdout(StringIO()):
+            _prepare(Path(work))
+            device = str(keras.ops.zeros(()).device)
+            for _, argv in EXAMPLES:
+                if argv[0] in {"train", "predict"}:
+                    _check_execution(argv, device)
+            with (
+                patch("deepposekit.cli.main", return_value=0),
+                self.assertRaisesRegex(RuntimeError, "Expected train"),
+            ):
+                _check_execution(("train", "training.toml"), device)
 
     def test_grouped_help_wraps_and_respects_color(self):
         class Terminal(StringIO):
@@ -263,6 +381,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(int(trained.train_model.optimizer.iterations), 1)
 
     def test_training_recipe_extracts_exact_toml_and_resolved_settings(self):
+        import keras
+
         config = self.path / "recipe.toml"
         source = (
             self.config.read_text()
@@ -313,6 +433,14 @@ class WorkflowTests(unittest.TestCase):
             parse_constant=lambda value: self.fail(f"Invalid JSON number: {value}"),
         )
         self.assertEqual(settings["working_directory"], str(Path.cwd()))
+        runtime = settings["runtime"]
+        self.assertEqual(runtime["keras"], keras.__version__)
+        self.assertEqual(runtime["keras_backend"], keras.config.backend())
+        self.assertIn(runtime["imgaug"]["distribution"], ("imgaug", "imaug", None))
+        self.assertEqual(settings["checkpoint"]["optimizer_iterations"], 2)
+        if keras.config.backend() == "torch":
+            device = next(self.model.train_model.parameters()).device
+            self.assertEqual(runtime["device"], str(device))
         self.assertEqual(settings["data"]["path"], str(self.annotations))
         self.assertEqual(settings["data"]["dataset"], "images")
         self.assertEqual(settings["data"]["preprocessing"], "camera LUT + CLAHE")
@@ -351,6 +479,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(status, 0, errors)
         best_settings = json.loads(best_output)
         self.assertEqual(best_settings["checkpoint"]["epoch"], 1)
+        self.assertEqual(best_settings["checkpoint"]["optimizer_iterations"], 1)
         self.assertEqual(
             best_settings["observed_epoch_end_learning_rates"], observed[:1]
         )
@@ -362,6 +491,7 @@ class WorkflowTests(unittest.TestCase):
         batch_settings = json.loads(batch_output)
         self.assertEqual(batch_settings["checkpoint"]["epoch"], 1)
         self.assertEqual(batch_settings["checkpoint"]["batch"], 1)
+        self.assertEqual(batch_settings["checkpoint"]["optimizer_iterations"], 1)
         self.assertEqual(batch_settings["observed_epoch_end_learning_rates"], [])
 
         copied = self.path / "recipe-copy.keras"
@@ -435,6 +565,36 @@ class WorkflowTests(unittest.TestCase):
         report = json.loads(metrics.read_text())
         self.assertEqual(report["frames"], 5)
         self.assertEqual(len(report["per_keypoint_mean_px"]), 2)
+
+    def test_compiled_prediction_reuses_one_graph_and_keeps_short_batch(self):
+        import torch._inductor
+
+        # A plain FX interpreter would accept in-place operations that fail
+        # during Inductor's graph validation. Exercise the real compiler.
+        output = self.path / "compiled.npy"
+        with patch(
+            "torch._inductor.compile", wraps=torch._inductor.compile,
+        ) as compile_model:
+            status, _, errors = invoke(
+                "predict", self.checkpoint, self.video, output,
+                "--gray", "--batch-size", 2, "--compile",
+            )
+        self.assertEqual(status, 0, errors)
+        compile_model.assert_called_once()
+        expected = self.model.predict(self.images, batch_size=2, verbose=0)
+        np.testing.assert_allclose(np.load(output), expected, atol=1e-6)
+
+    def test_compile_failure_leaves_existing_predictions_intact(self):
+        output = self.path / "retained.npy"
+        np.save(output, [1])
+        with patch("torch.export.export", side_effect=RuntimeError("export failed")):
+            status, _, errors = invoke(
+                "predict", self.checkpoint, self.video, output,
+                "--gray", "--batch-size", 2, "--compile", "--overwrite",
+            )
+        self.assertEqual(status, 1)
+        self.assertIn("export failed", errors)
+        np.testing.assert_array_equal(np.load(output), [1])
 
     def test_predict_explicit_files_with_one_model_load(self):
         other = self.path / "other recording.avi"
@@ -1215,6 +1375,45 @@ class WorkflowTests(unittest.TestCase):
             with ExitStack() as other, self.assertRaises(FileExistsError):
                 _callback_list(read_training_config(second), None, False, other)
         self.assertFalse(reserved.exists())
+
+    def test_interrupted_backup_checks_runtime_before_restoring_either_generation(self):
+        from deepposekit.cli.training import _TrainingBackup
+
+        config = self.path / "interrupted.toml"
+        config.write_text(
+            self.config.read_text()
+            .replace("model.keras", "interrupted.keras")
+            .replace("epochs = 1", "epochs = 3")
+            .replace(
+                '"TerminateOnNaN"',
+                '{name="BackupAndRestore", backup_dir="interrupted", double_checkpoint=true}',
+            )
+        )
+        save = _TrainingBackup._save_model
+
+        def interrupt(callback):
+            save(callback)
+            if callback._current_epoch == 2:
+                raise RuntimeError("interrupted after two epochs")
+
+        with patch.object(_TrainingBackup, "_save_model", interrupt):
+            status, _, errors = invoke("train", config)
+        self.assertEqual(status, 1)
+        self.assertIn("interrupted after two epochs", errors)
+        current = self.path / "interrupted/latest.weights.h5"
+        self.assertTrue(current.with_suffix(".h5.bkp").exists())
+        for corrupt in (False, True):
+            if corrupt:
+                current.write_bytes(b"simulated incomplete backup")
+            status, _, errors = invoke(
+                "train", config, "--overwrite", "--augmentation-engine", "none"
+            )
+            self.assertEqual(status, 1)
+            self.assertIn("interrupted backup belongs to different inputs", errors)
+            self.assertFalse((self.path / "interrupted.keras").exists())
+        status, _, errors = invoke("train", config, "--overwrite")
+        self.assertEqual(status, 0, errors)
+        self.assertTrue((self.path / "interrupted.keras").exists())
 
     def test_backup_remains_when_final_checkpoint_publication_fails(self):
         from deepposekit.models.engine import BaseModel

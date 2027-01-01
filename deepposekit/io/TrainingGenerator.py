@@ -13,18 +13,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from keras.config import floatx
 from keras.utils import PyDataset
+import imgaug as ia
 import imgaug.augmenters as iaa
 
 import numpy as np
 import copy
 
-from deepposekit.utils.keypoints import draw_confidence_maps
+from deepposekit.utils.io import epoch_order, split_indices
+from deepposekit.utils.keypoints import (
+    MISSING_KEYPOINT,
+    normalize_missing_keypoints,
+    numpy_to_imgaug,
+    training_confidence_maps,
+)
 from deepposekit.io.BaseGenerator import BaseGenerator
 
 import warnings
 
 __all__ = ["TrainingGenerator"]
+
+
+class _MissingKeypoint(ia.Keypoint):
+    """Keep missingness through imgaug coordinate changes and FlipAxis swaps."""
+
+    def deepcopy(self, x=None, y=None):
+        return type(self)(self.x if x is None else x, self.y if y is None else y)
 
 
 class TrainingGenerator(PyDataset):
@@ -176,11 +191,9 @@ class TrainingGenerator(PyDataset):
                 "`n_validation` is 0. Increase `validation_split` to use a validation set."
             )
 
-        val_index = np.random.choice(self.index, self.n_validation, replace=False)
-        self.val_index = self.index[val_index]
-        # indices for training set in  sample_index
-        train_index = np.invert(np.isin(self.index, self.val_index))
-        self.train_index = self.index[train_index]
+        self.train_index, self.val_index = split_indices(
+            self.index, self.n_validation, np.random
+        )
         self.n_train = len(self.train_index)
         self.n_keypoints = self.generator.keypoints_shape[0]
 
@@ -258,11 +271,9 @@ class TrainingGenerator(PyDataset):
 
     def on_epoch_end(self):
         """Updates indexes after each epoch"""
-        self.train_range = np.arange(self.n_train)
-        self.val_range = np.arange(self.n_validation)
-        if self.shuffle:
-            np.random.shuffle(self.train_range)
-            np.random.shuffle(self.val_range)
+        self.train_range, self.val_range = epoch_order(
+            self.n_train, self.n_validation, self.shuffle, np.random
+        )
 
     def load_batch(self, indexes):
         if self.validation:
@@ -277,8 +288,32 @@ class TrainingGenerator(PyDataset):
         for idx in range(images.shape[0]):
             images_idx = images[idx, None]
             keypoints_idx = keypoints[idx, None]
-            augmented_idx = self.augmenter(images=images_idx, keypoints=keypoints_idx)
-            images_aug_idx, keypoints_aug_idx = augmented_idx
+            missing = np.flatnonzero(keypoints[idx, :, 0] == MISSING_KEYPOINT)
+            if self.confidence and missing.size:
+                annotated = numpy_to_imgaug(images[idx], keypoints[idx])
+                for i in missing:
+                    annotated.keypoints[i] = _MissingKeypoint(*keypoints[idx, i])
+                keypoints_idx = [annotated]
+            images_aug_idx, keypoints_aug_idx = self.augmenter(
+                images=images_idx, keypoints=keypoints_idx
+            )
+            if self.confidence and missing.size:
+                augmented = keypoints_aug_idx[0]
+                marked = [
+                    i
+                    for i, point in enumerate(augmented.keypoints)
+                    if isinstance(point, _MissingKeypoint)
+                ]
+                if (
+                    len(marked) != missing.size
+                    or len(augmented.keypoints) != keypoints.shape[1]
+                ):
+                    raise ValueError(
+                        "Augmentation must preserve keypoint count and missing keypoint markers."
+                    )
+                coords = augmented.to_xy_array().astype(keypoints.dtype, copy=False)
+                coords[marked] = MISSING_KEYPOINT
+                keypoints_aug_idx = coords[None]
             images_aug.append(images_aug_idx)
             keypoints_aug.append(keypoints_aug_idx)
 
@@ -289,20 +324,15 @@ class TrainingGenerator(PyDataset):
     def generate_batch(self, indexes):
         """Generates data containing batch_size samples"""
         X, y = self.load_batch(indexes)
+        if self.confidence:
+            y = normalize_missing_keypoints(y)
         if self.augmenter is not None and not self.validation:
             X, y = self.augment(X, y)
         if self.confidence:
-            y = draw_confidence_maps(
-                images=X,
-                keypoints=y,
-                graph=self.graph,
-                output_shape=self.output_shape,
-                use_graph=self.use_graph,
-                sigma=self.output_sigma,
+            y = training_confidence_maps(
+                X, y, self.graph, self.output_shape, self.use_graph,
+                self.output_sigma, self.graph_scale, dtype=floatx(),
             )
-            y *= 255
-            if self.use_graph:
-                y[..., self.n_keypoints :] *= self.graph_scale
         if self.n_outputs > 1:
             y = (y,) * self.n_outputs
 
