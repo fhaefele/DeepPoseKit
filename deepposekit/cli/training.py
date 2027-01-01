@@ -343,8 +343,9 @@ class _TrainingCheckpoint(callbacks.ModelCheckpoint):
 class _TrainingBackup(keras.callbacks.BackupAndRestore):
     """Clean up the backup generation written by this training run."""
 
-    def __init__(self, **options):
+    def __init__(self, *, run_ids, **options):
         super().__init__(**options)
+        self._run_ids = run_ids
         self._written = set()
 
     @property
@@ -382,11 +383,11 @@ class _TrainingBackup(keras.callbacks.BackupAndRestore):
                 )
         self._written = owned
 
-    def recover_completed(self, run_id):
-        if run_id is None or not self._completed_path.is_file():
+    def recover_completed(self):
+        if self._run_ids is None or not self._completed_path.is_file():
             return False
         with h5py.File(self._completed_path, "r") as weights:
-            if weights.attrs.get("deepposekit_training_run") not in run_id:
+            if weights.attrs.get("deepposekit_training_run") not in self._run_ids:
                 raise ValueError(
                     "The completed backup belongs to different inputs or training options. "
                     "Restore the original inputs or use a new backup directory."
@@ -404,6 +405,23 @@ class _TrainingBackup(keras.callbacks.BackupAndRestore):
         with h5py.File(self._completed_path) as weights:
             return weights.attrs.get("deepposekit_training_settings")
 
+    def _load_model(self):
+        # Keras calls this again after restoring the previous generation.
+        # Let corrupt HDF5 raise OSError for fallback, but never mix runs.
+        if self._run_ids is not None:
+            if Path(self._weights_path).is_file():
+                with h5py.File(self._weights_path, "r") as weights:
+                    saved = weights.attrs.get("deepposekit_training_run")
+                legacy = saved is None and len(self._run_ids) > 1
+                if not legacy and saved not in self._run_ids:
+                    raise ValueError(
+                        "The interrupted backup belongs to different inputs or training "
+                        "options. Restore the original settings or use a new backup directory."
+                    )
+            elif Path(self._training_metadata_path).exists():
+                raise OSError("Backup metadata exists without model weights")
+        super()._load_model()
+
     def _save_model(self):
         written = [current for current, _ in self._generations]
         if self.double_checkpoint:
@@ -411,6 +429,9 @@ class _TrainingBackup(keras.callbacks.BackupAndRestore):
                 previous for current, previous in self._generations if current.exists()
             )
         super()._save_model()
+        if self._run_ids is not None:
+            with h5py.File(self._weights_path, "r+") as weights:
+                weights.attrs["deepposekit_training_run"] = self._run_ids[0]
         self._written.update(written)
 
     def on_train_end(self, logs=None):
@@ -456,7 +477,7 @@ def _callback_type(name):
     return builtin_class(namespace, name, keras.callbacks.Callback)
 
 
-def _callback_list(config, selected, overwrite, resources, *, run_id=None, record=None):
+def _callback_list(config, selected, overwrite, resources, *, run_ids=None, record=None):
     protected = {
         path.resolve()
         for path in (
@@ -514,7 +535,7 @@ def _callback_list(config, selected, overwrite, resources, *, run_id=None, recor
     for index, (name, _, options) in enumerate(specs):
         if name != "BackupAndRestore":
             continue
-        callback = _TrainingBackup(**options)
+        callback = _TrainingBackup(run_ids=run_ids, **options)
         for path in callback.files:
             _check_callback_path(path, protected)
             if path.is_symlink() or path.exists() and not path.is_file():
@@ -523,7 +544,7 @@ def _callback_list(config, selected, overwrite, resources, *, run_id=None, recor
 
     # A publication retry must leave metrics and other training outputs intact.
     recovered = [
-        backup for backup in backups.values() if backup.recover_completed(run_id)
+        backup for backup in backups.values() if backup.recover_completed()
     ]
     if recovered:
         return [], recovered
@@ -900,13 +921,13 @@ def train(args):
         record = _TrainingRecord(config, model, selected, steps)
         fit = dict(config.fit_options)
         recovered = []
-        run_id = None
+        run_ids = None
         if "callbacks" in fit:
             if any(
                 name == "BackupAndRestore"
                 for name, _ in named_list(fit["callbacks"], "[training].callbacks")
             ):
-                run_id = _training_run_ids(
+                run_ids = _training_run_ids(
                     config, selected, output, record.settings["runtime"],
                     allow_legacy=(
                         getattr(args, "device", "auto") == "auto"
@@ -920,7 +941,7 @@ def train(args):
                 selected,
                 args.overwrite,
                 resources,
-                run_id=run_id,
+                run_ids=run_ids,
                 record=record,
             )
         backups = recovered or [
@@ -947,7 +968,7 @@ def train(args):
             for backup in backups:
                 backup.store_completed(
                     model.train_model,
-                    run_id[0],
+                    run_ids[0],
                     model._training_files[TRAINING_SETTINGS_ENTRY],
                 )
         model.save(output, overwrite=args.overwrite)

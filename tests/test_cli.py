@@ -1376,6 +1376,45 @@ class WorkflowTests(unittest.TestCase):
                 _callback_list(read_training_config(second), None, False, other)
         self.assertFalse(reserved.exists())
 
+    def test_interrupted_backup_checks_runtime_before_restoring_either_generation(self):
+        from deepposekit.cli.training import _TrainingBackup
+
+        config = self.path / "interrupted.toml"
+        config.write_text(
+            self.config.read_text()
+            .replace("model.keras", "interrupted.keras")
+            .replace("epochs = 1", "epochs = 3")
+            .replace(
+                '"TerminateOnNaN"',
+                '{name="BackupAndRestore", backup_dir="interrupted", double_checkpoint=true}',
+            )
+        )
+        save = _TrainingBackup._save_model
+
+        def interrupt(callback):
+            save(callback)
+            if callback._current_epoch == 2:
+                raise RuntimeError("interrupted after two epochs")
+
+        with patch.object(_TrainingBackup, "_save_model", interrupt):
+            status, _, errors = invoke("train", config)
+        self.assertEqual(status, 1)
+        self.assertIn("interrupted after two epochs", errors)
+        current = self.path / "interrupted/latest.weights.h5"
+        self.assertTrue(current.with_suffix(".h5.bkp").exists())
+        for corrupt in (False, True):
+            if corrupt:
+                current.write_bytes(b"simulated incomplete backup")
+            status, _, errors = invoke(
+                "train", config, "--overwrite", "--augmentation-engine", "none"
+            )
+            self.assertEqual(status, 1)
+            self.assertIn("interrupted backup belongs to different inputs", errors)
+            self.assertFalse((self.path / "interrupted.keras").exists())
+        status, _, errors = invoke("train", config, "--overwrite")
+        self.assertEqual(status, 0, errors)
+        self.assertTrue((self.path / "interrupted.keras").exists())
+
     def test_backup_remains_when_final_checkpoint_publication_fails(self):
         from deepposekit.models.engine import BaseModel
 
