@@ -446,7 +446,7 @@ deepposekit inspect labeled.h5
 Train or fine-tune from a TOML config.
 
 ```text
-deepposekit train [-h] [--color {auto,always,never}] [--init-from INIT_FROM] [--custom-generator CUSTOM_GENERATOR] [--custom-generator-args ...] [--backend {keras-torch,torch,keras-tensorflow}] [--device {auto,cpu,cuda}] [--precision {default,fp32,tf32,bf16}] [--output OUTPUT] [--resume] [--augmentation-engine {imaug,native,none}] [--overwrite] config
+deepposekit train [-h] [--color {auto,always,never}] [--init-from INIT_FROM] [--custom-generator CUSTOM_GENERATOR] [--custom-generator-args ...] [--backend {keras-torch,torch,keras-tensorflow}] [--device {auto,cpu,cuda}] [--precision {default,fp32,tf32,bf16}] [--verbose {0,1,2}] [--output OUTPUT] [--resume] [--augmentation-engine {imaug,native,none}] [--overwrite] config
 ```
 
 | Argument or flags | Required | Default | Description |
@@ -460,6 +460,7 @@ deepposekit train [-h] [--color {auto,always,never}] [--init-from INIT_FROM] [--
 | `--backend` | No | — | Execution backend. Native .pt files use torch. Keras defaults to PyTorch. Values `keras-torch`, `torch`, `keras-tensorflow`. |
 | `--device` | No | — | Device (default: auto). Values `auto`, `cpu`, `cuda`. |
 | `--precision` | No | — | Arithmetic mode. BF16 is available for native torch training only. Values `default`, `fp32`, `tf32`, `bf16`. |
+| `--verbose` | No | — | Override training progress on stderr. Use 0 for silent, 1 for batch updates or 2 for epoch summaries. Values `0`, `1`, `2`. |
 | `--output` | No | — | Override the TOML checkpoint path. |
 | `--resume` | No | `false` | Continue native Adam and scheduler state from --init-from FILE.pt. |
 | `--augmentation-engine` | No | — | Override the recipe's augmentation engine. Choose none to disable transforms. Values `imaug`, `native`, `none`. |
@@ -479,13 +480,14 @@ deepposekit train training.toml
 Compare training backends in separate processes.
 
 ```text
-deepposekit benchmark [-h] [--color {auto,always,never}] [--backends {all,keras-torch,torch,keras-tensorflow} [{all,keras-torch,torch,keras-tensorflow} ...]] --output-dir OUTPUT_DIR [--init-from INIT_FROM] [--validation VALIDATION] [--device {auto,cpu,cuda}] config
+deepposekit benchmark [-h] [--color {auto,always,never}] [--verbose {0,1,2}] [--backends {all,keras-torch,torch,keras-tensorflow} [{all,keras-torch,torch,keras-tensorflow} ...]] --output-dir OUTPUT_DIR [--init-from INIT_FROM] [--validation VALIDATION] [--device {auto,cpu,cuda}] config
 ```
 
 | Argument or flags | Required | Default | Description |
 | --- | --- | --- | --- |
 | `-h`, `--help` | No | — | show this help message and exit |
 | `--color` | No | `"auto"` | Terminal colors (default: auto). Values `auto`, `always`, `never`. |
+| `--verbose` | No | — | Override training progress on stderr. Use 0 for silent, 1 for batch updates or 2 for epoch summaries. Values `0`, `1`, `2`. |
 | `config` | Yes | — | Shared training config without file-writing callbacks. |
 | `--backends` | No | `["all"]` | Run each selected backend once, in order (default: all). Values `all`, `keras-torch`, `torch`, `keras-tensorflow`. |
 | `--output-dir` | Yes | — | New directory for checkpoints, logs and report.json. |

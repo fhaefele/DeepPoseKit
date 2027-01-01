@@ -95,6 +95,15 @@ recorded devices and precision modes before interpreting timings. For GPU
 comparisons run `--backends keras-torch torch` and `--backends keras-tensorflow`
 separately, using the corresponding extras and separate output directories.
 
+Use `--verbose 2` with `train` or `benchmark` for one summary per epoch,
+`--verbose 1` for batch progress or `--verbose 0` for quiet training. This
+overrides `verbose` in the TOML `[training]` table. Native CLI training
+defaults to batch progress in a terminal and epoch summaries in a log.
+Progress goes to stderr, leaving stdout for the checkpoint path or JSON.
+The benchmark also saves each backend's output in `<backend>.train.log`.
+Validation loss appears when the training recipe includes validation data.
+An external `--validation` holdout is scored after training.
+
 Native training uses Adam and MSE. From scratch it initializes through Keras
 on CPU. It can also start from a supported `.keras` or `.pt` file. Use
 `--resume --init-from previous.pt` to continue for the requested number of

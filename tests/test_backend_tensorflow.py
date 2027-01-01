@@ -16,7 +16,7 @@ from fixtures.backbone_reference import create_annotations
 
 @unittest.skipUnless(find_spec("tensorflow"), "requires --extra tensorflow")
 class TensorFlowBackendTest(unittest.TestCase):
-    def cli(self, *args):
+    def cli(self, *args, with_stderr=False):
         env = os.environ.copy()
         env.pop("KERAS_BACKEND", None)
         env.update(CUDA_VISIBLE_DEVICES="-1", KERAS_TORCH_DEVICE="cpu")
@@ -27,7 +27,7 @@ class TensorFlowBackendTest(unittest.TestCase):
             capture_output=True,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return result.stdout
+        return result if with_stderr else result.stdout
 
     def test_benchmark_all_backends(self):
         with TemporaryDirectory() as temporary:
@@ -39,18 +39,22 @@ class TensorFlowBackendTest(unittest.TestCase):
             config = root / "training.toml"
             config.write_text(
                 '[data]\nannotations = "train.h5"\ndataset = "frames"\n'
-                "[generator]\nuse_graph = false\nshuffle = false\n"
+                "[generator]\nuse_graph = false\nshuffle = false\nvalidation_split = 0.25\n"
                 '[model]\nname = "StackedDenseNet"\ngrowth_rate = 8\nn_transitions = 3\n'
                 "[compile]\njit_compile = false\n"
-                "[training]\nbatch_size = 2\nepochs = 1\nsteps_per_epoch = 1\n"
+                "[training]\nbatch_size = 2\nepochs = 2\nsteps_per_epoch = 1\n"
                 "random_seed = 23\nverbose = 0\n"
                 "[augmentation]\nrotations = [90]\nflip_probability = 0.5\n"
             )
             output = root / "results"
-            report = json.loads(self.cli(
+            result = self.cli(
                 "benchmark", config, "--backends", "all", "--validation",
                 root / "holdout.h5", "--device", "cpu", "--output-dir", output,
-            ))
+                "--verbose", "2", with_stderr=True,
+            )
+            report = json.loads(result.stdout)
+            self.assertGreaterEqual(result.stderr.count("Epoch 1/2"), 3)
+            self.assertGreaterEqual(result.stderr.count("val_loss"), 6)
             self.assertEqual(report, json.loads((output / "report.json").read_text()))
             self.assertEqual(
                 [run["backend"] for run in report["runs"]],
@@ -58,6 +62,9 @@ class TensorFlowBackendTest(unittest.TestCase):
             )
             for run in report["runs"]:
                 with self.subTest(backend=run["backend"]):
+                    log = Path(run["train"]["log"]).read_text()
+                    self.assertIn("Epoch 2/2", log)
+                    self.assertIn("val_loss", log)
                     self.assertTrue(Path(run["train"]["output"]).is_file())
                     self.assertIn("cpu", run["runtime"]["device"].lower())
                     self.assertEqual(run["runtime"]["precision"], "fp32")
@@ -69,6 +76,7 @@ class TensorFlowBackendTest(unittest.TestCase):
                     else:
                         self.assertEqual(settings["random_seeds"]["generator"], 23)
                         self.assertFalse(settings["training"]["shuffle"])
+                        self.assertEqual(settings["training"]["verbose"], 2)
                     metrics = run["evaluate"]["metrics"]
                     self.assertEqual(metrics["frames"], len(frames))
                     self.assertTrue(np.isfinite(metrics["per_keypoint_mean_px"]).all())

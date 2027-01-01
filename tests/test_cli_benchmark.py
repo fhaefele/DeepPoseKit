@@ -4,7 +4,7 @@ import json
 import sys
 import unittest
 from argparse import ArgumentParser
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
@@ -30,6 +30,10 @@ class BenchmarkTests(unittest.TestCase):
         self.process = self.enterContext(
             patch.object(benchmark.subprocess, "run", side_effect=self.execute)
         )
+        self.enterContext(patch.object(benchmark, "_run_logged", self.logged))
+
+    def logged(self, command, **kwargs):
+        return self.process(command, **kwargs).returncode
 
     @staticmethod
     def execute(command, *, stdout=None, stderr=None, **kwargs):
@@ -85,6 +89,8 @@ class BenchmarkTests(unittest.TestCase):
                 calls[0].kwargs["env"]["DPK_BENCHMARK_CONFIG_SHA256"],
                 sha256(original).hexdigest(),
             )
+            self.assertEqual(calls[0].kwargs["progress"], backend)
+            self.assertIsNone(calls[2].kwargs["progress"])
             self.assertIsNone(calls[2].kwargs["env"])
             self.assertIn("--dataset=frames", evaluate)
             self.assertEqual(run["runtime"]["device"], "cpu")
@@ -104,6 +110,31 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(run["evaluate"]["metrics"]["mean_error_px"], 2.5)
         self.assertEqual(self.config.read_bytes(), original)
         self.assertEqual(self.checkpoint.read_bytes(), b"initial")
+
+    def test_verbosity_override_only_affects_training(self):
+        self.config.write_text("[training]\nverbose = 0")
+        status, _ = self.invoke(
+            "--backends", "torch", "--verbose", "2", "--validation", str(self.config)
+        )
+        self.assertEqual(status, 0)
+        train, inspect, evaluate = self.process.call_args_list
+        self.assertEqual(train.kwargs["progress"], "torch")
+        self.assertEqual(train.args[0][-2:], ["--verbose", "2"])
+        for call in (inspect, evaluate):
+            self.assertNotIn("--verbose", call.args[0])
+
+    def test_quiet_training(self):
+        for index, (config, options) in enumerate((
+            ("verbose = 0", []),
+            ("[training]\nverbose = 0", []),
+            ("[training]\nverbose = 1", ["--verbose", "0"]),
+        )):
+            with self.subTest(config=config):
+                self.output = self.output.parent / str(index)
+                self.config.write_text(config)
+                status, _ = self.invoke("--backends", "torch", *options)
+                self.assertEqual(status, 0)
+                self.assertIsNone(self.process.call_args_list[-2].kwargs["progress"])
 
     def test_failure_is_reported_and_next_backend_still_runs(self):
         def execute(command, *, stdout=None, stderr=None, **kwargs):
@@ -215,3 +246,42 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "callbacks"):
             self.invoke()
         self.process.assert_not_called()
+
+
+class BenchmarkStreamTests(unittest.TestCase):
+    def test_partial_updates_are_live_and_log_preserves_bytes_on_failure(self):
+        with TemporaryDirectory() as directory:
+            ack = Path(directory) / "seen"
+            log = Path(directory) / "torch.train.log"
+
+            class Progress(StringIO):
+                def flush(self):
+                    super().flush()
+                    if self.getvalue().endswith("batch 1\r"):
+                        ack.touch()
+
+            # Wait for the partial update before completing a split UTF-8 character.
+            script = r"""
+import os, sys, time
+os.write(2, b"batch 1\r\xe2")
+deadline = time.monotonic() + 5
+while not os.path.exists(sys.argv[1]):
+    if time.monotonic() >= deadline:
+        sys.exit(1)
+    time.sleep(0.01)
+os.write(1, b"\x9c\x93\n")
+sys.exit(7)
+"""
+            with redirect_stderr(Progress()) as err, redirect_stdout(StringIO()) as out:
+                stage = benchmark._execute(
+                    [sys.executable, "-B", "-c", script, str(ack)],
+                    Path(directory) / "torch.pt",
+                    log,
+                    {},
+                    progress="torch",
+                )
+            self.assertEqual(stage["returncode"], 7)
+            self.assertEqual(stage["error"], "batch 1\r✓")
+            self.assertEqual(log.read_bytes(), "batch 1\r✓\n".encode())
+            self.assertEqual(err.getvalue(), "Training torch\nbatch 1\r✓\n")
+            self.assertEqual(out.getvalue(), "")

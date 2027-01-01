@@ -5,15 +5,17 @@ import os
 import subprocess
 import sys
 import tomllib
+from codecs import getincrementaldecoder
 from hashlib import sha256
 from time import perf_counter
 
-from deepposekit.cli import _path
+from deepposekit.cli import _path, add_verbosity
 from deepposekit.cli.components import config_path, named_list
 from deepposekit.cli.runtime import BACKENDS, DEVICES
 
 
 def configure(parser):
+    add_verbosity(parser)
     _path(
         parser,
         "config",
@@ -55,27 +57,51 @@ def _check_inputs(inputs):
             raise OSError(f"Benchmark input changed: {path}")
 
 
-def _execute(command, output, log, inputs, *, env=None):
+def _run_logged(command, *, stdout, env, progress):
+    if not progress:
+        return subprocess.run(
+            command, check=False, stdout=stdout, stderr=subprocess.STDOUT, env=env
+        ).returncode
+
+    print(f"Training {progress}", file=sys.stderr, flush=True)
+    decoder = getincrementaldecoder("utf-8")(errors="replace")
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env
+    ) as process:
+        try:
+            # Progress bars can update many times without a newline.
+            while chunk := process.stdout.read1(65536):
+                stdout.write(chunk)
+                stdout.flush()
+                sys.stderr.write(decoder.decode(chunk))
+                sys.stderr.flush()
+            sys.stderr.write(decoder.decode(b"", final=True))
+            sys.stderr.flush()
+            return process.wait()
+        except BaseException:
+            process.kill()
+            raise
+
+
+def _execute(command, output, log, inputs, *, env=None, progress=None):
     with log.open("xb") as stream:
         start = perf_counter()
         stage = {"log": str(log), "returncode": None}
         try:
             _check_inputs(inputs)
-            result = subprocess.run(
-                command, check=False, stdout=stream, stderr=subprocess.STDOUT, env=env
-            )
+            code = _run_logged(command, stdout=stream, env=env, progress=progress)
             _check_inputs(inputs)
         except OSError as error:
             stage["error"] = str(error)
             return stage
         finally:
             stage["elapsed_seconds"] = perf_counter() - start
-    stage["returncode"] = result.returncode
-    if result.returncode:
+    stage["returncode"] = code
+    if code:
         with log.open("rb") as stream:
             stream.seek(max(0, log.stat().st_size - 2048))
             message = stream.read().decode(errors="replace").strip()
-        stage["error"] = message or f"Process exited with code {result.returncode}"
+        stage["error"] = message or f"Process exited with code {code}"
     elif not output.is_file():
         stage["error"] = f"Missing output: {output}"
     else:
@@ -169,6 +195,9 @@ def run(args):
     module = getattr(args, "cuda_module", None) or "deepposekit"
     launch = [sys.executable, "-m", module]
     train_env = dict(os.environ, DPK_BENCHMARK_CONFIG_SHA256=report["config_sha256"])
+    verbose = args.verbose
+    if verbose is None:
+        verbose = training.get("verbose", settings.get("verbose", 1))
     failed = False
     for backend in backends:
         run = {"backend": backend}
@@ -179,8 +208,15 @@ def run(args):
         train = [*launch, "train", str(config), *options, "--output", str(checkpoint)]
         if args.init_from:
             train.extend(["--init-from", report["init_from"]])
+        if args.verbose is not None:
+            train.extend(["--verbose", str(args.verbose)])
         run["train"] = _execute(
-            train, checkpoint, directory / f"{backend}.train.log", inputs, env=train_env
+            train,
+            checkpoint,
+            directory / f"{backend}.train.log",
+            inputs,
+            env=train_env,
+            progress=backend if verbose else None,
         )
         if "error" not in run["train"]:
             try:
