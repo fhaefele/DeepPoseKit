@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -169,6 +170,116 @@ scales = [0.8, 1.1]
         metadata["train_generator_config"]["config"]["use_graph"] = True
         with self.assertRaisesRegex(ValueError, "use_graph=False"):
             data.PoseData(self.labels, metadata, augmentation=flip, **options)
+
+    def test_acceleration_is_opt_in_and_requires_cuda(self):
+        raw = self.recipe.read_bytes()
+        self.assertEqual(training.Recipe.from_toml(raw).acceleration, "none")
+        for value in (b'true', b'"fp16"', b'1', b'[]'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "acceleration"):
+                training.Recipe.from_toml(raw + b"acceleration = " + value)
+        for mode in ("tf32", "bf16"):
+            self.recipe.write_bytes(raw + f'acceleration = "{mode}"'.encode())
+            output = self.root / "no_cuda.pt"
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "NVIDIA CUDA"):
+                train(self.source, self.recipe, output)
+            self.assertFalse(output.exists())
+
+    def test_bf16_recasts_updated_weights_inside_disabled_autocast(self):
+        layer = torch.nn.Linear(1, 1, bias=False)
+        with torch.no_grad():
+            layer.weight.fill_(1)
+        pose = SimpleNamespace(network=layer, device=torch.device("cpu"))
+        observed = []
+        layer.register_forward_hook(lambda m, args, y: observed.append(y.item()))
+        optimizer = torch.optim.Adam(layer.parameters(), lr=0.1)
+        # Exercise the same autocast cache on CPU without a CUDA requirement.
+        autocast = torch.autocast
+
+        def cpu_forward(device, **options):
+            return autocast("cpu", **options)
+
+        batches = [(torch.ones(1, 1, 1), torch.zeros(1, 1))] * 3
+        with autocast("cpu", enabled=False), patch.object(torch, "autocast", cpu_forward):
+            training._epoch(pose, batches, 3, optimizer, bf16=True)
+        self.assertEqual(len(observed), 3)
+        self.assertGreater(observed[0], observed[1])
+        self.assertGreater(observed[1], observed[2])
+
+    def test_unaccelerated_resume_preserves_legacy_settings(self):
+        first = self.root / "first.pt"
+        standard = train(self.source, self.recipe, first)
+        self.assertNotIn("acceleration", standard.runs[-1]["settings"])
+        self.recipe.write_bytes(self.recipe.read_bytes() + b'acceleration = "none"')
+        resumed = train(first, self.recipe, self.root / "resumed.pt", resume=True)
+        self.assertEqual(resumed.runs[-1]["settings"], standard.runs[-1]["settings"])
+        standard.runs[-1]["settings"]["acceleration"] = "tf32"
+        modified = self.root / "modified.pt"
+        standard.save(modified)
+        with self.assertRaisesRegex(ValueError, "same data and training settings"):
+            train(modified, self.recipe, self.root / "rejected.pt", resume=True)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_tf32_checkpoint_and_resume(self):
+        if (
+            torch.version.hip is not None
+            or torch.cuda.get_device_capability(0)[0] < 8
+            or not torch.backends.cudnn.enabled
+            or torch.backends.cudnn.conv.fp32_precision != "tf32"
+            or os.environ.get("NVIDIA_TF32_OVERRIDE") == "0"
+        ):
+            self.skipTest("cuDNN TF32 required")
+        self._check_cuda_resume("tf32")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_bf16_checkpoint_and_resume(self):
+        with torch.cuda.device(0):
+            if torch.version.hip is not None or not torch.cuda.is_bf16_supported(
+                including_emulation=False
+            ):
+                self.skipTest("NVIDIA BF16 required")
+        self._check_cuda_resume("bf16")
+
+    def _check_cuda_resume(self, mode):
+        raw = self.recipe.read_bytes()
+        self.recipe.write_bytes(raw + f'acceleration = "{mode}"'.encode())
+        first = self.root / f"{mode}.pt"
+        original = training.torch_runtime("cuda:0")["tf32"]
+        trained = train(self.source, self.recipe, first, device="cuda:0")
+        settings = trained.runs[-1]["settings"]
+        self.assertEqual(settings["acceleration"], mode)
+        self.assertTrue(trained.optimizer_state["param_groups"][0]["fused"])
+        self.assertEqual(settings["tf32"], original)
+        restored = NativePose.load(first, device="cuda:0")
+        torch.testing.assert_close(
+            trained.predict(self.frames[:2]), restored.predict(self.frames[:2])
+        )
+        cpu = NativePose.load(first)
+        self.assertTrue(torch.isfinite(cpu.predict(self.frames[:2])).all())
+        original_epoch = training._epoch
+
+        def check_start(pose, batches, count, optimizer=None, start=0, bf16=False):
+            if optimizer is not None:
+                self.assertEqual(start, 3)
+                # Compare the actual optimizer handed to the first resumed step,
+                # including both Adam moments, before it mutates any slots.
+                torch.testing.assert_close(
+                    optimizer.state_dict(), trained.optimizer_state, rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    pose.network.state_dict(), trained.network.state_dict(), rtol=0, atol=0
+                )
+            return original_epoch(pose, batches, count, optimizer, start, bf16)
+
+        with patch.object(training, "_epoch", side_effect=check_start):
+            resumed = train(
+                first, self.recipe, self.root / f"{mode}-resumed.pt",
+                device="cuda:0", resume=True,
+            )
+        self.assertEqual(resumed.runs[-1]["steps"], 6)
+        self.assertTrue(all(
+            int(slot["step"]) == 6 for slot in resumed.optimizer_state["state"].values()
+        ))
+        self.assertEqual(training.torch_runtime("cuda:0")["tf32"], original)
 
     def test_bad_augmentation_recipe_is_rejected(self):
         base = self.recipe.read_bytes()

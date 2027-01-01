@@ -1,6 +1,6 @@
 """Ordered StackedDenseNet training from a shared checkpoint."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict, dataclass
 import hashlib
 from itertools import islice
@@ -17,6 +17,7 @@ from deepposekit._runtime import torch_runtime
 from .augmentation import Augmentation
 from .checkpoint import NativePose
 from .data import PoseData
+from .model import fast_batch_norm
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class Recipe:
     steps_per_epoch: int | None = None
     learning_rate: float = 0.0001
     augmentation: Augmentation | None = None
+    acceleration: str = "none"
 
     @classmethod
     def from_toml(cls, raw):
@@ -47,6 +49,8 @@ class Recipe:
         return cls(**config)
 
     def __post_init__(self):
+        if self.acceleration not in ("none", "tf32", "bf16"):
+            raise ValueError("acceleration must be 'none', 'tf32' or 'bf16'")
         for name in ("annotations", "dataset"):
             if not isinstance(getattr(self, name), str) or not getattr(self, name):
                 raise ValueError(f"{name} must be a nonempty string")
@@ -65,7 +69,28 @@ class Recipe:
             raise ValueError("Invalid learning rate or validation split")
 
 
-def _epoch(pose, batches, count, optimizer=None, start=0):
+def _check_acceleration(mode, device):
+    if mode == "none":
+        return
+    if device.type != "cuda" or torch.version.hip is not None:
+        raise ValueError("Native acceleration requires NVIDIA CUDA")
+    if torch.is_autocast_enabled("cuda"):
+        raise ValueError("Start accelerated training outside an autocast context")
+    with torch.cuda.device(device):
+        if mode == "bf16":
+            if not torch.cuda.is_bf16_supported(including_emulation=False):
+                raise ValueError("GPU lacks hardware support for BF16")
+        elif (
+            torch.cuda.get_device_capability()[0] < 8
+            or torch.backends.cudnn.conv.fp32_precision != "tf32"
+            or not torch.backends.cudnn.enabled
+            or os.environ.get("NVIDIA_TF32_OVERRIDE") == "0"
+        ):
+            # Precision flags affect other threads. Leave them to the application.
+            raise ValueError("TF32 requires an Ampere or newer GPU and cuDNN TF32 enabled")
+
+
+def _epoch(pose, batches, count, optimizer=None, start=0, bf16=False):
     training = optimizer is not None
     pose.network.train(training)
     total = 0.0
@@ -74,11 +99,19 @@ def _epoch(pose, batches, count, optimizer=None, start=0):
             if training:
                 optimizer.zero_grad(set_to_none=True)
             targets = targets.to(pose.device)
-            outputs = pose.network(images.to(pose.device))
+            # An outer (even disabled) autocast scope can keep cached weights
+            # alive across Adam updates. Never reuse those casts in training.
+            precision = (
+                torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False)
+                if bf16 else nullcontext()
+            )
+            with precision:
+                outputs = pose.network(images.to(pose.device))
             if any(y.shape != targets.shape for y in outputs):
                 raise ValueError("Model outputs and confidence map shapes disagree")
-            loss = sum(torch.nn.functional.mse_loss(y, targets) for y in outputs)
-            if not torch.isfinite(loss):
+            loss = sum(torch.nn.functional.mse_loss(y.float(), targets) for y in outputs)
+            value = loss.item()
+            if not isfinite(value):
                 raise ValueError("Nonfinite StackedDenseNet loss")
             if training:
                 loss.backward()
@@ -86,12 +119,17 @@ def _epoch(pose, batches, count, optimizer=None, start=0):
                 group = optimizer.param_groups[0]
                 group["eps"] = 1e-7 / sqrt(1 - group["betas"][1] ** step)
                 optimizer.step()
-            total += loss.item()
+            total += value
     return total / count
 
 
 def train(checkpoint, recipe, output, *, device="cpu", resume=False):
-    """Fine-tune a .keras or .pt file. Resume continues Adam at an epoch boundary."""
+    """Fine-tune a .keras or .pt file. Resume continues Adam at an epoch boundary.
+
+    The optional TOML field acceleration selects BF16 autocast ("bf16") or
+    uses the caller's enabled cuDNN TF32 mode ("tf32") on NVIDIA CUDA.
+    The default ("none") preserves the original implementation and precision.
+    """
     recipe = Path(recipe)
     output = Path(output)
     if output.suffix != ".pt" or not output.parent.is_dir():
@@ -102,6 +140,8 @@ def train(checkpoint, recipe, output, *, device="cpu", resume=False):
     options = Recipe.from_toml(raw)
     path = (recipe.parent / options.annotations).resolve()
     pose = NativePose.load(checkpoint, device=device)
+    _check_acceleration(options.acceleration, pose.device)
+    accelerated = options.acceleration != "none"
     # An older .keras file can lack names learned on the first native run.
     # Retain those constraints even for a fresh optimizer on new annotations.
     generator = pose.metadata["train_generator_config"]
@@ -121,10 +161,11 @@ def train(checkpoint, recipe, output, *, device="cpu", resume=False):
         data = PoseData(
             stream, metadata, dataset=options.dataset, shuffle=False,
             random_seed=options.random_seed, validation_split=options.validation_split,
-            augmentation=options.augmentation, device=pose.device,
+            augmentation=options.augmentation, device=pose.device, fast_targets=accelerated,
         )
         _check_annotations(path, initial)
-        _fit(pose, data, path, digest, options, raw, resume)
+        with fast_batch_norm(pose.network) if accelerated else nullcontext():
+            _fit(pose, data, path, digest, options, raw, resume)
         _check_annotations(path, initial)
     pose.save(output)
     return pose
@@ -165,7 +206,18 @@ def _fit(pose, data, path, digest, options, raw, resume):
     else:
         settings["augmentation"]["algorithm_version"] = 1
         settings["augmentation"]["seed_policy"] = "random_seed + zero-based optimizer step"
-    optimizer = torch.optim.Adam(pose.network.parameters(), lr=options.learning_rate)
+    runtime = torch_runtime(pose.device)
+    accelerated = options.acceleration != "none"
+    bf16 = options.acceleration == "bf16"
+    if accelerated:
+        settings["tf32"] = runtime["tf32"]
+        settings["fused_adam"] = True
+    else:
+        # Keep settings compatible with checkpoints created before acceleration.
+        settings.pop("acceleration")
+    optimizer = torch.optim.Adam(
+        pose.network.parameters(), lr=options.learning_rate, fused=True if accelerated else None
+    )
     step = 0
     if resume:
         if not pose.runs or pose.optimizer_state is None:
@@ -180,7 +232,7 @@ def _fit(pose, data, path, digest, options, raw, resume):
     run = {
         "training.toml": raw, "settings": settings, "source_sha256": pose.source_sha256,
         "resume": resume, "initial_step": step, "history": [],
-        "runtime": torch_runtime(pose.device),
+        "runtime": runtime,
         "missing_keypoints": "nonfinite, -99999 or (-1, -1) before transforms",
     }
     for _ in range(options.epochs):
@@ -193,11 +245,12 @@ def _fit(pose, data, path, digest, options, raw, resume):
         with closing(
             data.batches(options.batch_size, start_batch=cursor, start_step=step)
         ) as batches:
-            metrics = {"loss": _epoch(pose, batches, count, optimizer, step), "steps": count}
+            loss = _epoch(pose, batches, count, optimizer, step, bf16)
+            metrics = {"loss": loss, "steps": count}
         step += count
         if validation:
             with closing(data.batches(options.validation_batch_size, validation=True)) as batches:
-                metrics["val_loss"] = _epoch(pose, batches, validation)
+                metrics["val_loss"] = _epoch(pose, batches, validation, None, 0, bf16)
         run["history"].append(metrics)
     # A finite last loss does not guarantee a finite final update, particularly
     # without validation. Check the model and all Adam slots before publishing.
