@@ -58,6 +58,65 @@ The default training and prediction workflows only need PyTorch. The Keras
 TensorBoard callback still requires TensorFlow. Use `CSVLogger` to log metrics
 without TensorFlow. PyTorch training supports one step per execution.
 
+### Select and compare backends
+
+| `--backend` | Training output | Runtime |
+| --- | --- | --- |
+| `keras-torch` (default) | `.keras` | Keras on PyTorch |
+| `keras-tensorflow` | `.keras` | Keras on optional TensorFlow 2.21 |
+| `torch` | `.pt` | Native PyTorch for supported StackedDenseNet models |
+
+CLI flags override `backend`, `device` and `precision` in the training TOML's
+`[runtime]` table. A `.pt` file selects native PyTorch. For prediction and
+evaluation without an explicit backend, the CLI honors `KERAS_BACKEND` and
+otherwise uses a saved TensorFlow runtime if installed. Run each Keras
+backend in a separate process.
+
+```bash
+# Compare all three on CPU. Use a new output directory for each run.
+uv run --locked --extra tensorflow deepposekit benchmark training.toml \
+    --backends all --device cpu --init-from initial.keras \
+    --validation holdout.h5 --output-dir comparison
+
+# TensorFlow GPU and PyTorch GPU use separate environments.
+uv run --locked --no-group cpu --extra tensorflow-gpu deepposekit doctor \
+    --backend keras-tensorflow --device cuda
+uv run --locked --no-group cpu --extra gpu deepposekit train training.toml \
+    --backend torch --device cuda --precision tf32 --output native.pt
+```
+
+For a controlled comparison, share initial weights with `--init-from`, set
+`random_seed` and `shuffle = false` in both `[generator]` and `[training]`,
+and use an independent holdout. The report includes process startup, training
+and saving in the training time. Evaluation runs separately. Compare the
+recorded devices and precision modes before interpreting timings. For GPU
+comparisons run `--backends keras-torch torch` and `--backends keras-tensorflow`
+separately, using the corresponding extras and separate output directories.
+
+Native training uses Adam and MSE. From scratch it initializes through Keras
+on CPU. It can also start from a supported `.keras` or `.pt` file. Use
+`--resume --init-from previous.pt` to continue for the requested number of
+additional epochs with saved optimizer and scheduler state. Inspect the
+embedded recipe and resolved settings with `inspect native.pt --training-config`
+and `inspect native.pt --training-settings`. For legacy HDF5 models, first
+use `convert` with a Keras backend. TF32 and native training's BF16 mode
+require compatible NVIDIA GPUs.
+
+A shared recipe may use `TerminateOnNaN`, `ReduceLROnPlateau` and
+`EarlyStopping`. Omit callbacks that write files. For shared augmentation
+use the following table in place of `[generator].augmenter`. Keras uses imaug
+and native PyTorch uses tensor operations. Both apply horizontal flips, then
+counterclockwise rotation in degrees and uniform scaling. Random draws and
+pixel interpolation can differ. Use `--augmentation-engine none` for an
+unaugmented training run.
+
+```toml
+[augmentation]
+flip_probability = 0.5
+rotations = [-12, -6, 0, 6, 12]
+scales = [0.9, 1.0, 1.1]
+```
+
 ## Command line
 
 From a checkout, run `uv run --locked deepposekit --help` or
